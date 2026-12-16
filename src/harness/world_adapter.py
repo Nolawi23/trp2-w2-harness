@@ -234,7 +234,7 @@ class WorldAdapter:
         tool_map: dict[str, MappedTool],
         caller: ToolCaller,
         customer_returns_source: str,
-        retry_delays_s: tuple[float, ...] = (0.4, 0.8, 1.6, 3.2, 6.0),
+        retry_delays_s: tuple[float, ...] = (0.5, 1.0, 2.0, 2.0),
     ) -> None:
         self.tool_map = tool_map
         self._caller = caller
@@ -249,7 +249,7 @@ class WorldAdapter:
         caller: ToolCaller,
         required_ops: tuple[str, ...] = HALDEN_REQUIRED_OPS,
         require_customer_returns: bool = True,
-        retry_delays_s: tuple[float, ...] = (0.4, 0.8, 1.6, 3.2, 6.0),
+        retry_delays_s: tuple[float, ...] = (0.5, 1.0, 2.0, 2.0),
     ) -> WorldAdapter:
         by_name: dict[str, dict[str, Any]] = {}
         for tool in tools:
@@ -307,7 +307,7 @@ class WorldAdapter:
         use_factory_tools: bool = False,
         required_ops: tuple[str, ...] = HALDEN_REQUIRED_OPS,
         require_customer_returns: bool = True,
-        retry_delays_s: tuple[float, ...] = (0.4, 0.8, 1.6, 3.2, 6.0),
+        retry_delays_s: tuple[float, ...] = (0.5, 1.0, 2.0, 2.0),
     ) -> WorldAdapter:
         tools = discovered.factory_tools if use_factory_tools else (
             discovered.app_tools or discovered.factory_tools

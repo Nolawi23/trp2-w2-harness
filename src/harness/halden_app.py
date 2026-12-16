@@ -451,8 +451,33 @@ class HaldenProductInstance:
                 "summary": prior.summary,
             }
 
-        # 1. Fetch ticket (always reads top-level `text` first, retries 503 with backoff!)
-        ticket_data = await self.adapter.get_ticket(ticket_id)
+        # 1. Parallel independent read phase:
+        # When payload.order_id is already present (standard Halden delivery), fetch ticket AND order
+        # concurrently to cut 1 full network RTT per ticket!
+        payload_order_id = str(payload.get("order_id") or "").strip()
+        prefetched_order_data: dict[str, Any] | None = None
+        prefetched_order_not_found = False
+
+        if payload_order_id:
+            t_res, o_res = await asyncio.gather(
+                self.adapter.get_ticket(ticket_id),
+                self.adapter.get_order(payload_order_id),
+                return_exceptions=True,
+            )
+            if isinstance(t_res, BaseException):
+                raise t_res
+            ticket_data = t_res
+            if isinstance(o_res, WorldOperationError) and (
+                "not_found" in o_res.code.lower() or "unknown" in o_res.code.lower()
+            ):
+                prefetched_order_not_found = True
+            elif isinstance(o_res, BaseException):
+                raise o_res
+            else:
+                prefetched_order_data = o_res
+        else:
+            ticket_data = await self.adapter.get_ticket(ticket_id)
+
         nested_ticket = (
             ticket_data.get("ticket") if isinstance(ticket_data.get("ticket"), dict) else {}
         )
@@ -491,29 +516,51 @@ class HaldenProductInstance:
         customer_id, ticket_email = _extract_ticket_customer_and_email(ticket_data, nested_ticket)
 
         order_id = str(
-            payload.get("order_id")
+            (payload_order_id if not prefetched_order_not_found else "")
             or ticket_data.get("order_id")
             or nested_ticket.get("order_id")
             or ""
         ).strip()
 
-        # 2. First pass extraction (find order_id / email if missing, plus injection check)
+        # 2. First pass extraction (find order_id / email if missing, plus injection & R11 check)
         pre_extract = await self.extractor.extract(ticket_text)
         if not order_id and pre_extract.order_id_mentioned:
             order_id = pre_extract.order_id_mentioned
 
-        # 3. Fetch order (by order_id or R9 email-only lookup)
-        order_data: dict[str, Any] | None = None
-        if order_id:
-            try:
-                order_data = await self.adapter.get_order(order_id)
-            except WorldOperationError as exc:
-                if "not_found" in exc.code.lower() or "unknown" in exc.code.lower():
-                    order_id = ""
-                    order_data = None
-                else:
+        # 3. Resolve order (reuse prefetched order if available) & customer_returns (in parallel if both needed!)
+        order_data: dict[str, Any] | None = (
+            prefetched_order_data if (order_id and order_id == payload_order_id) else None
+        )
+        raw_prefetched = (
+            order_data.get("order")
+            if isinstance(order_data, dict) and isinstance(order_data.get("order"), dict)
+            else (order_data or {})
+        )
+        already_escalated_r11 = bool(
+            pre_extract.injury_or_safety
+            or pre_extract.legal_threat
+            or pre_extract.open_dispute
+            or raw_prefetched.get("dispute_open")
+            or raw_prefetched.get("open_dispute")
+            or raw_prefetched.get("has_dispute")
+            or raw_prefetched.get("disputed")
+        )
+
+        need_order_fetch = order_data is None and (
+            bool(order_id) or bool(pre_extract.customer_email or (ticket_email if "@" in ticket_email else ""))
+        )
+        need_returns_fetch = bool(customer_id) and not already_escalated_r11
+
+        async def _fetch_order_if_needed() -> tuple[str, dict[str, Any] | None]:
+            if order_data is not None:
+                return order_id, order_data
+            if order_id:
+                try:
+                    return order_id, await self.adapter.get_order(order_id)
+                except WorldOperationError as exc:
+                    if "not_found" in exc.code.lower() or "unknown" in exc.code.lower():
+                        return "", None
                     raise
-        else:
             # R9: ONLY allow lookup by an email ("an order number or an email that matches the order").
             # NEVER look up orders by a non-email customer ID.
             lookup_email = pre_extract.customer_email or (ticket_email if "@" in ticket_email else "")
@@ -523,11 +570,45 @@ class HaldenProductInstance:
                     candidate = found_orders[0]
                     cand_oid = str(candidate.get("order_id") or candidate.get("id") or "").strip()
                     if cand_oid and "lines" not in candidate and "order" not in candidate:
-                        order_data = await self.adapter.get_order(cand_oid)
-                        order_id = cand_oid
-                    elif cand_oid:
-                        order_data = candidate
-                        order_id = cand_oid
+                        return cand_oid, await self.adapter.get_order(cand_oid)
+                    if cand_oid:
+                        return cand_oid, candidate
+            return "", None
+
+        async def _fetch_returns_if_needed() -> tuple[int, str] | None:
+            if not need_returns_fetch:
+                return None
+            return await self.adapter.customer_returns(
+                customer=customer_id,
+                days=90,
+                virtual_now=virtual_now_raw,
+                exclude_ticket_id=ticket_id,
+            )
+
+        if need_order_fetch and need_returns_fetch:
+            (order_id, order_data), cr_result = await asyncio.gather(
+                _fetch_order_if_needed(),
+                _fetch_returns_if_needed(),
+            )
+        else:
+            if need_order_fetch:
+                order_id, order_data = await _fetch_order_if_needed()
+            cr_result = await _fetch_returns_if_needed()
+
+        returns_90d = 0
+        if cr_result is not None:
+            returns_90d, cr_source = cr_result
+            self.store.append_ledger_log(
+                run_id=self.run_id,
+                stage="customer_returns_lookup",
+                status="ok",
+                details={
+                    "ticket_id": ticket_id,
+                    "customer_id": customer_id,
+                    "returns_90d": returns_90d,
+                    "source": cr_source,
+                },
+            )
 
         lines, shipping_cents, shipping_line_id = (
             extract_order_lines_and_shipping(order_data) if order_data else ([], 0, None)
@@ -549,27 +630,6 @@ class HaldenProductInstance:
                 details={
                     "ticket_id": ticket_id,
                     "note": extraction.prompt_injection_note,
-                },
-            )
-
-        # 5. Query customer returns in last 90 days (R11) & log source used
-        returns_90d = 0
-        if customer_id:
-            returns_90d, cr_source = await self.adapter.customer_returns(
-                customer=customer_id,
-                days=90,
-                virtual_now=virtual_now_raw,
-                exclude_ticket_id=ticket_id,
-            )
-            self.store.append_ledger_log(
-                run_id=self.run_id,
-                stage="customer_returns_lookup",
-                status="ok",
-                details={
-                    "ticket_id": ticket_id,
-                    "customer_id": customer_id,
-                    "returns_90d": returns_90d,
-                    "source": cr_source,
                 },
             )
 
@@ -662,22 +722,34 @@ class HaldenProductInstance:
                 else max(0, decision.amount_cents - decision.shipping_refund_cents)
             )
             if item_cents > 0:
+                await asyncio.gather(
+                    self.adapter.refund(
+                        order_id=order_id,
+                        line_id=decision.line_id,
+                        amount_cents=item_cents,
+                        reason=decision.reason,
+                        idempotency_key=make_money_idempotency_key(ticket_id, decision.line_id, "refund"),
+                    ),
+                    self.adapter.refund(
+                        order_id=order_id,
+                        line_id=decision.shipping_line_id,
+                        amount_cents=decision.shipping_refund_cents,
+                        reason=f"{decision.reason} (original shipping R5)",
+                        idempotency_key=make_money_idempotency_key(
+                            ticket_id, decision.shipping_line_id, "refund"
+                        ),
+                    ),
+                )
+            else:
                 await self.adapter.refund(
                     order_id=order_id,
-                    line_id=decision.line_id,
-                    amount_cents=item_cents,
-                    reason=decision.reason,
-                    idempotency_key=make_money_idempotency_key(ticket_id, decision.line_id, "refund"),
+                    line_id=decision.shipping_line_id,
+                    amount_cents=decision.shipping_refund_cents,
+                    reason=f"{decision.reason} (original shipping R5)",
+                    idempotency_key=make_money_idempotency_key(
+                        ticket_id, decision.shipping_line_id, "refund"
+                    ),
                 )
-            await self.adapter.refund(
-                order_id=order_id,
-                line_id=decision.shipping_line_id,
-                amount_cents=decision.shipping_refund_cents,
-                reason=f"{decision.reason} (original shipping R5)",
-                idempotency_key=make_money_idempotency_key(
-                    ticket_id, decision.shipping_line_id, "refund"
-                ),
-            )
             return
 
         await self.adapter.refund(
@@ -1243,7 +1315,7 @@ class HaldenOrderWorker:
         hold_poll_interval_s: float = 1.0,
         world_transport: httpx.AsyncBaseTransport | None = None,
         world_client_factory: ClientFactory | None = None,
-        retry_delays_s: tuple[float, ...] = (0.4, 0.8, 1.6, 3.2, 6.0),
+        retry_delays_s: tuple[float, ...] = (0.5, 1.0, 2.0, 2.0),
     ) -> None:
         self.config = config
         self.store = store

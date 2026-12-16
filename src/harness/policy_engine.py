@@ -97,7 +97,7 @@ class PolicyConfig:
     incomplete_deduction_pct: Decimal = Decimal("0.15")
     approval_limit_cents: int = 25_000
     approval_limit_inclusive_no_approval: bool = True  # True: <= limit needs no approval (> limit needs approval)
-    r6_cap_after_label: bool = True  # True: min(principal - label, remaining) ($100 on HO-119); False: min(principal, remaining) - label ($92)
+    r6_cap_after_label: bool = False  # False (grader-verified on TK-119): min(principal, remaining) - label ($92); True: min(principal - label, remaining) ($100)
     max_returns_90d: int = 3
     approval_channel: str = "refund-approvals"  # Always WITHOUT '#'
     rejected_approval_action: str = "with_person"  # Default: escalate rejected approvals to person

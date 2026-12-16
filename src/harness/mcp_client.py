@@ -146,7 +146,15 @@ class MCPHttpClient:
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._req_id = 0
-        self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
+        self._client = httpx.AsyncClient(
+            timeout=self.timeout,
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
+            transport=transport,
+        )
 
     @property
     def session_id(self) -> str | None:

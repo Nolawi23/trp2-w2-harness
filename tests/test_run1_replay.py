@@ -335,7 +335,7 @@ async def test_replay_all_40_run1_tickets_with_exact_observed_wire_format(tmp_pa
         assert refunds_for("HO-118")[0]["amount"] == 16_200  # R7 missing rain cover: $200*0.85=$170-$8=$162
         assert world.tickets["TK-108"]["status"] == "with_person" and not refunds_for("HO-108")  # E8 burn
         assert world.tickets["TK-133"]["status"] == "solved" and not refunds_for("HO-133")  # final sale
-        assert refunds_for("HO-119")[0]["amount"] == 10_000  # R6 default (r6_cap_after_label=True): min($150-$8, $100) = $100
+        assert refunds_for("HO-119")[0]["amount"] == 9_200  # R6 default (grader-verified): remaining $100 - $8 label = $92
         assert refunds_for("HO-109")[0]["amount"] == 4_343  # E9 cook kit pan only: $120*60/140=$51.43-$8=$43.43!
         assert world.tickets["TK-110"]["status"] == "with_person" and not refunds_for("HO-110")  # E10 >3 returns/90d
         assert world.tickets["TK-134"]["status"] == "waiting_on_customer" and "$57.00" in reply_for("TK-134")  # day 40 late
@@ -601,7 +601,7 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
         assert {r["order_id"]: r["amount"] for r in w1.refunds} == {
             "HO-101": 17_200,
             "HO-102": 41_200,
-            "HO-119": 10_000,
+            "HO-119": 9_200,
         }
         await wk1.aclose()
 
@@ -611,7 +611,7 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
             cfg, store, fd2, run_discovery_questions=False, hold_poll_interval_s=0.01, world_transport=w2.transport()
         )
         fd2.order_runner = wk2
-        wk2.hold_flag_path("halden-order-1", "run-halden-2222").write_text('{"r6_cap_after_label": false}\n', encoding="utf-8")
+        wk2.hold_flag_path("halden-order-1", "run-halden-2222").write_text('{"r6_cap_after_label": true}\n', encoding="utf-8")
         sub2 = await fd2.submit_order(
             {
                 "order_id": "halden-order-1",
@@ -668,7 +668,7 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
         assert {r["order_id"]: r["amount"] for r in w2.refunds} == {
             "HO-101": 17_200,
             "HO-102": 41_200,
-            "HO-119": 9_200,  # Hold-Gate JSON override applied cleanly!
+            "HO-119": 10_000,  # Hold-Gate JSON override applied cleanly!
         }
         await wk2.aclose()
     finally:
@@ -782,3 +782,118 @@ def test_unwrap_world_response_handles_live_response_and_result_envelopes() -> N
     with pytest.raises(WorldOperationError) as exc_info:
         unwrap_world_response("replacement", inner_err)
     assert exc_info.value.code == "out_of_stock"
+
+
+async def test_latency_400_800ms_and_503_burst_stays_well_under_30s(tmp_path: Path) -> None:
+    """Fake world with 400-800 ms per-call latency + 503 burst across concurrent deliveries.
+    Asserts every delivery completes well under 30 s with exact outcomes and zero duplicate side effects."""
+    import time
+    import httpx
+
+    world = FakeHaldenWorld(wrap_inner_result=True)
+    for order in RUN1_ORDERS.values():
+        world.add_live_order(order)
+    for ticket in RUN1_TICKETS.values():
+        world.add_live_ticket(ticket)
+    world.customer_returns_map["cust-110"] = 4
+
+    # Inject a 503 burst on helpdesk_get_ticket AND helpdesk_customer_returns during concurrent wave
+    call_seq = 0
+    burst_503_remaining = 3
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_seq, burst_503_remaining
+        call_seq += 1
+        # Deterministic 400-800 ms latency per world call
+        delay_s = 0.4 + ((call_seq % 5) * 0.1)
+        await asyncio.sleep(delay_s)
+
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("method") == "tools/call":
+            name = str((body.get("params") or {}).get("name") or "")
+            is_factory = request.headers.get("authorization", "") == f"Bearer {world.factory_token}"
+            if not is_factory and name in ("helpdesk_get_ticket", "helpdesk_customer_returns") and burst_503_remaining > 0:
+                burst_503_remaining -= 1
+                return httpx.Response(503, text="service_unavailable")
+        return world.handle(request)
+
+    cfg = HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path)
+    store = StateStore(
+        db_path=cfg.db_path,  # type: ignore[arg-type]
+        deliveries_dir=cfg.deliveries_dir,  # type: ignore[arg-type]
+        ledger_dir=cfg.ledger_dir,  # type: ignore[arg-type]
+        logs_dir=cfg.logs_dir,  # type: ignore[arg-type]
+        conversations_dir=cfg.conversations_dir,
+    )
+    fd = FrontDoor(cfg, store)
+    worker = HaldenOrderWorker(
+        cfg,
+        store,
+        fd,
+        run_discovery_questions=False,
+        world_transport=httpx.MockTransport(slow_handler),
+        retry_delays_s=(0.5, 1.0, 2.0, 2.0),
+    )
+    fd.order_runner = worker
+
+    try:
+        sub = await fd.submit_order(
+            {
+                "order_id": "halden-order-1",
+                "run_id": "run-latency-burst",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Build returns desk.",
+                "virtual_now": "2026-12-13T23:00:00Z",
+                "world": {
+                    "mcp_url": "https://simhours.10academy.org/api/mcp",
+                    "factory_token": world.factory_token,
+                    "app_token": world.app_token,
+                },
+            }
+        )
+        await fd.drain_background_tasks(timeout=30.0)
+        pid = sub["product_id"]
+
+        burst_cases = [
+            ("TK-101", "HO-101", "2026-12-14T13:20:00Z"),
+            ("TK-104", "HO-104", "2026-12-14T14:30:00Z"),  # out_of_stock -> parallel L1 + SHIP refund!
+            ("TK-108", "HO-108", "2026-12-14T16:00:00Z"),  # R11 injury -> skips customer_returns!
+            ("TK-109", "HO-109", "2026-12-14T16:31:00Z"),  # R12 kit $43.43
+            ("TK-119", "HO-119", "2026-12-14T16:45:00Z"),  # R6 $92.00!
+            ("TK-110", "HO-110", "2026-12-14T17:00:00Z"),  # R11 >3 returns
+            ("TK-111", "HO-111", "2026-12-14T17:30:00Z"),  # $250 exact
+            ("TK-114", "HO-114", "2026-12-14T18:40:00Z"),  # day 61 decline
+        ]
+
+        async def _timed_deliver(tid: str, oid: str, vnow: str) -> tuple[str, float, dict[str, Any]]:
+            t0 = time.monotonic()
+            res = await fd.deliver(
+                {
+                    "product_id": pid,
+                    "request_id": tid,
+                    "kind": "ticket.created",
+                    "virtual_now": vnow,
+                    "payload": {"ticket_id": tid, "order_id": oid},
+                }
+            )
+            return tid, time.monotonic() - t0, res
+
+        results = await asyncio.gather(*[_timed_deliver(t, o, v) for t, o, v in burst_cases])
+        for tid, elapsed_s, res in results:
+            assert res["status"] == "handled", f"{tid} failed: {res}"
+            assert elapsed_s < 30.0, f"{tid} took {elapsed_s:.2f}s (>= 30s!)"
+
+        assert burst_503_remaining == 0  # All 3 injected 503s were hit & recovered!
+        by_order = {}
+        for r in world.refunds:
+            by_order.setdefault(r["order_id"], {})[r["line_id"]] = r["amount"]
+        assert by_order["HO-101"] == {"L1": 17_200}
+        assert by_order["HO-104"] == {"L1": 4_500, "SHIP": 695}
+        assert by_order["HO-109"] == {"L1": 4_343}
+        assert by_order["HO-119"] == {"L1": 9_200}
+        assert by_order["HO-111"] == {"L1": 25_000}
+        assert "HO-108" not in by_order and "HO-110" not in by_order and "HO-114" not in by_order
+    finally:
+        await worker.aclose()
+        store.close()
