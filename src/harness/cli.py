@@ -19,6 +19,7 @@ from harness.config import (
     HarnessConfig,
 )
 from harness.front_door import FrontDoor
+from harness.halden_app import HaldenOrderWorker
 from harness.relay import RelayWorker
 from harness.storage import StateStore
 
@@ -69,10 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="INFO",
         help="Logging verbosity (default: INFO).",
     )
+    parser.add_argument(
+        "--enable-llm-extractor",
+        action="store_true",
+        help="Enable optional LLM JSON-only text extraction alongside deterministic safety rules.",
+    )
     return parser
 
 
-def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str]:
+def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str, bool]:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = HarnessConfig(
@@ -83,10 +89,12 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str]
         poll_wait_s=args.poll_wait_s,
         poll_concurrency=args.poll_concurrency,
     )
-    return config, args.log_level
+    return config, args.log_level, bool(args.enable_llm_extractor)
 
 
-async def _run_worker(config: HarnessConfig, relay_key: str) -> None:
+async def _run_worker(
+    config: HarnessConfig, relay_key: str, *, enable_llm_extractor: bool = False
+) -> None:
     store = StateStore(
         db_path=config.db_path,  # type: ignore[arg-type]
         deliveries_dir=config.deliveries_dir,  # type: ignore[arg-type]
@@ -94,6 +102,16 @@ async def _run_worker(config: HarnessConfig, relay_key: str) -> None:
         logs_dir=config.logs_dir,  # type: ignore[arg-type]
     )
     front_door = FrontDoor(config, store)
+    halden_worker: HaldenOrderWorker | None = None
+    if config.mode == "runtime":
+        halden_worker = HaldenOrderWorker(
+            config,
+            store,
+            front_door,
+            enable_llm_extractor=enable_llm_extractor,
+        )
+        front_door.order_runner = halden_worker
+
     worker = RelayWorker(config, store, front_door, relay_key=relay_key)
 
     loop = asyncio.get_running_loop()
@@ -106,12 +124,14 @@ async def _run_worker(config: HarnessConfig, relay_key: str) -> None:
     try:
         await worker.run_forever()
     finally:
+        if halden_worker is not None:
+            await halden_worker.aclose()
         store.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
-        config, log_level = parse_config(argv)
+        config, log_level, enable_llm_extractor = parse_config(argv)
         relay_key = config.resolve_relay_key()
     except ConfigSafetyError as exc:
         print(f"SAFETY REFUSAL: {exc}", file=sys.stderr)
@@ -129,15 +149,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     logging.getLogger(__name__).info(
-        "Starting trp2-w2-harness (env=%s mode=%s poll_wait_s=%d poll_concurrency=%d)",
+        "Starting trp2-w2-harness (env=%s mode=%s poll_wait_s=%d poll_concurrency=%d llm_extractor=%s)",
         config.env,
         config.mode,
         config.poll_wait_s,
         config.poll_concurrency,
+        enable_llm_extractor,
     )
 
     try:
-        asyncio.run(_run_worker(config, relay_key))
+        asyncio.run(_run_worker(config, relay_key, enable_llm_extractor=enable_llm_extractor))
     except KeyboardInterrupt:
         pass
     return 0

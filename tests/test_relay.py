@@ -132,8 +132,7 @@ async def test_relay_handles_all_4_kinds_and_dedupes_message_id(
     assert len(by_id["msg-del-1"]) == 2
     assert by_id["msg-del-1"][0]["output"] == by_id["msg-del-1"][1]["output"]
     assert "error" not in by_id["msg-del-1"][1]
-    assert by_id["msg-wh-1"][0]["output"]["received"] is True
-    assert by_id["msg-wh-1"][0]["output"]["duplicate"] is False
+    assert by_id["msg-wh-1"][0]["output"] == {}
 
     # Webhook was persisted durably in SQLite outbox
     pending = store.list_pending_webhooks()

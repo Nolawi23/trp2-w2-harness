@@ -71,13 +71,23 @@ class FrontDoor:
         *,
         order_runner: OrderRunner | None = None,
         deliver_handler: DeliverHandler | None = None,
+        webhook_callback: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.order_runner: OrderRunner = order_runner or ContractCheckOrderWorker(config, store)
         self.deliver_handler = deliver_handler
+        self.webhook_callback = webhook_callback
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._deliver_locks: dict[str, asyncio.Lock] = {}
+
+    def set_deliver_handler(self, handler: DeliverHandler | None) -> None:
+        self.deliver_handler = handler
+
+    def set_webhook_callback(
+        self, callback: Callable[[], Awaitable[None]] | None
+    ) -> None:
+        self.webhook_callback = callback
 
     def _track_task(self, coro: Awaitable[None]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)
@@ -419,7 +429,7 @@ class FrontDoor:
         run_id: str | None = None,
     ) -> dict[str, Any]:
         """Durably persist incoming webhook to SQLite outbox BEFORE replying ok/2xx."""
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         entity_key = _extract_webhook_entity_key(event_type, data)
         started_at = utc_now_iso()
 
@@ -446,6 +456,9 @@ class FrontDoor:
                 }
             ),
         )
+        if not is_duplicate and self.webhook_callback is not None:
+            self._track_task(self.webhook_callback())
+
         return {
             "ok": True,
             "received": True,

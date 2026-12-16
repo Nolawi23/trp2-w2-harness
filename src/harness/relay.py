@@ -318,6 +318,9 @@ class RelayWorker:
             return await self.front_door.dispatch_call(tool_name, arguments)
 
         if kind == "health":
+            tool_name, arguments = extract_call_request(item)
+            if tool_name == "describe":
+                return await self.front_door.describe(arguments)
             payload = item.get("payload") if isinstance(item.get("payload"), dict) else item
             return await self.front_door.handle_health(payload)
 
@@ -327,12 +330,14 @@ class RelayWorker:
 
         if kind == "webhook":
             webhook_id, event_type, payload, run_id = extract_webhook_request(item, message_id)
-            return await self.front_door.handle_webhook(
+            await self.front_door.handle_webhook(
                 webhook_id=webhook_id,
                 event_type=event_type,
                 payload=payload,
                 run_id=run_id,
             )
+            # Observed Relay endpoint_reply contract: reply {} fast after durable outbox write.
+            return {}
 
         raise FrontDoorError("unsupported_kind", f"Unsupported Relay item kind: {kind!r}")
 
@@ -347,7 +352,7 @@ class RelayWorker:
         if error is not None:
             args["error"] = error
         else:
-            args["output"] = sanitize_relay_output(output or {"ok": True})
+            args["output"] = sanitize_relay_output({} if output is None else output)
 
         reply_result = await self.relay_client.call_tool(
             "endpoint_reply",

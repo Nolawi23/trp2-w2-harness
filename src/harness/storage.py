@@ -81,6 +81,38 @@ class WebhookOutboxRecord:
     processed_at: str | None
 
 
+@dataclass(slots=True)
+class PendingApprovalRecord:
+    approval_id: str
+    product_id: str
+    run_id: str
+    ticket_id: str
+    order_id: str
+    line_id: str | None
+    policy_version: str
+    action: str
+    amount_cents: int
+    reason: str
+    rules: list[str]
+    status: str
+    created_at: str
+    decided_at: str | None
+
+
+@dataclass(slots=True)
+class TicketDecisionRecord:
+    product_id: str
+    ticket_id: str
+    policy_version: str
+    action: str
+    amount_cents: int
+    target_status: str
+    deliver_status: str
+    summary: str
+    rules: list[str]
+    updated_at: str
+
+
 class StateStore:
     """SQLite WAL durable state + append-only JSONL logs for deliveries, ledger, and envelopes."""
 
@@ -189,6 +221,40 @@ class StateStore:
 
                 CREATE INDEX IF NOT EXISTS idx_webhook_outbox_status
                     ON webhook_outbox(status, id);
+
+                CREATE TABLE IF NOT EXISTS pending_approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    product_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    order_id TEXT NOT NULL,
+                    line_id TEXT,
+                    policy_version TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    rules_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pending_approvals_ticket
+                    ON pending_approvals(ticket_id);
+
+                CREATE TABLE IF NOT EXISTS ticket_decisions (
+                    product_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    target_status TEXT NOT NULL,
+                    deliver_status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    rules_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (product_id, ticket_id)
+                );
                 """
             )
 
@@ -693,6 +759,189 @@ class StateStore:
                 """,
                 (status, now, outbox_id),
             )
+
+    # ------------------------------------------------------------------
+    # Pending Approvals & Per-Ticket Decisions (Exactly-Once + v1->v2 Pinning)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_pending_approval(row: sqlite3.Row) -> PendingApprovalRecord:
+        return PendingApprovalRecord(
+            approval_id=row["approval_id"],
+            product_id=row["product_id"],
+            run_id=row["run_id"],
+            ticket_id=row["ticket_id"],
+            order_id=row["order_id"],
+            line_id=row["line_id"],
+            policy_version=row["policy_version"],
+            action=row["action"],
+            amount_cents=int(row["amount_cents"]),
+            reason=row["reason"],
+            rules=json.loads(row["rules_json"]),
+            status=row["status"],
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+        )
+
+    def save_pending_approval(
+        self,
+        *,
+        approval_id: str,
+        product_id: str,
+        run_id: str,
+        ticket_id: str,
+        order_id: str,
+        line_id: str | None,
+        policy_version: str,
+        action: str,
+        amount_cents: int,
+        reason: str,
+        rules: list[str],
+    ) -> PendingApprovalRecord:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO pending_approvals (
+                    approval_id, product_id, run_id, ticket_id, order_id, line_id,
+                    policy_version, action, amount_cents, reason, rules_json,
+                    status, created_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                """,
+                (
+                    approval_id,
+                    product_id,
+                    run_id,
+                    ticket_id,
+                    order_id,
+                    line_id,
+                    policy_version,
+                    action,
+                    int(amount_cents),
+                    reason,
+                    json.dumps(rules, ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM pending_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_pending_approval(row)
+
+    def get_pending_approval(self, approval_id: str) -> PendingApprovalRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pending_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            return self._row_to_pending_approval(row) if row else None
+
+    def find_pending_approval_by_subject(self, subject: str) -> PendingApprovalRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM pending_approvals
+                WHERE ticket_id = ? OR order_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (subject, subject),
+            ).fetchone()
+            return self._row_to_pending_approval(row) if row else None
+
+    def mark_approval_decided(self, approval_id: str, status: str) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = ?, decided_at = ?
+                WHERE approval_id = ?
+                """,
+                (status, now, approval_id),
+            )
+
+    @staticmethod
+    def _row_to_ticket_decision(row: sqlite3.Row) -> TicketDecisionRecord:
+        return TicketDecisionRecord(
+            product_id=row["product_id"],
+            ticket_id=row["ticket_id"],
+            policy_version=row["policy_version"],
+            action=row["action"],
+            amount_cents=int(row["amount_cents"]),
+            target_status=row["target_status"],
+            deliver_status=row["deliver_status"],
+            summary=row["summary"],
+            rules=json.loads(row["rules_json"]),
+            updated_at=row["updated_at"],
+        )
+
+    def save_ticket_decision(
+        self,
+        *,
+        product_id: str,
+        ticket_id: str,
+        policy_version: str,
+        action: str,
+        amount_cents: int,
+        target_status: str,
+        deliver_status: str,
+        summary: str,
+        rules: list[str],
+    ) -> TicketDecisionRecord:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ticket_decisions (
+                    product_id, ticket_id, policy_version, action, amount_cents,
+                    target_status, deliver_status, summary, rules_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(product_id, ticket_id) DO UPDATE SET
+                    action = excluded.action,
+                    amount_cents = excluded.amount_cents,
+                    target_status = excluded.target_status,
+                    deliver_status = excluded.deliver_status,
+                    summary = excluded.summary,
+                    rules_json = excluded.rules_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    product_id,
+                    ticket_id,
+                    policy_version,
+                    action,
+                    int(amount_cents),
+                    target_status,
+                    deliver_status,
+                    summary,
+                    json.dumps(rules, ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                """
+                SELECT * FROM ticket_decisions
+                WHERE product_id = ? AND ticket_id = ?
+                """,
+                (product_id, ticket_id),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_ticket_decision(row)
+
+    def get_ticket_decision(
+        self, product_id: str, ticket_id: str
+    ) -> TicketDecisionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM ticket_decisions
+                WHERE product_id = ? AND ticket_id = ?
+                """,
+                (product_id, ticket_id),
+            ).fetchone()
+            return self._row_to_ticket_decision(row) if row else None
 
     # ------------------------------------------------------------------
     # Append-only JSONL logs

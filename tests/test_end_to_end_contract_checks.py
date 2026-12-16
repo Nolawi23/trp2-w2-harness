@@ -186,7 +186,7 @@ async def test_full_11_check_contract_sequence_over_relay(
             },
         }
     )
-    assert replies["cc-11"][0]["output"]["received"] is True
-    assert replies["cc-11"][0]["output"]["duplicate"] is False
+    assert replies["cc-11"][0]["output"] == {}
+    assert len(store.list_pending_webhooks()) == 1
 
     await relay.aclose()

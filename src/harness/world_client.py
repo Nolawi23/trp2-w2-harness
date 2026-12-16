@@ -206,6 +206,28 @@ class WorldMCPClient:
     async def call_view(self) -> Any:
         return await self.call_factory_tool("view", {}, aliases=("world_view", "world_brief"))
 
+    async def call_practice_reset(self, instance: str | None = None) -> Any:
+        args: dict[str, Any] = {}
+        if instance is not None:
+            args["instance"] = instance
+        return await self.call_factory_tool("practice_reset", args)
+
+    async def call_ask_person(self, *, persona_id: str, question: str) -> Any:
+        return await self.call_factory_tool(
+            "ask_person",
+            {"persona_id": persona_id, "question": question[:500]},
+        )
+
+    async def call_exact_factory_tool(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> Any:
+        return await self._get_factory_client().call_tool(tool_name, arguments or {})
+
+    async def call_exact_app_tool(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> Any:
+        return await self._get_app_client().call_tool(tool_name, arguments or {})
+
     async def call_mark_build_complete(
         self,
         *,
