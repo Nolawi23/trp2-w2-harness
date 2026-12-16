@@ -1,0 +1,454 @@
+"""Transport-agnostic Front Door handlers (factory@1.0.0)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from typing import Any, Awaitable, Callable
+
+from harness.config import (
+    CONTRACT_VERSION,
+    MAX_SUMMARY_CHARS,
+    VALID_DELIVER_STATUSES,
+    VALID_ORDER_KINDS,
+    HarnessConfig,
+)
+from harness.contract_worker import ContractCheckOrderWorker, OrderRunner
+from harness.redaction import redact_data, redact_string
+from harness.storage import StateStore, utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+DeliverHandler = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
+
+
+class FrontDoorError(Exception):
+    """Structured error returned to transport callers (Relay error or HTTP 4xx)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+class UnknownToolError(FrontDoorError):
+    """Raised when an unsupported front-door tool name is invoked."""
+
+    def __init__(self, tool_name: str) -> None:
+        super().__init__("unknown_tool", f"Unsupported front door tool: {tool_name!r}")
+
+
+def deterministic_product_id(client_name: str, order_id: str) -> str:
+    """Generate a deterministic, URL-safe product_id for kind='new_product'."""
+    slug = re.sub(r"[^a-z0-9]+", "-", client_name.strip().lower()).strip("-")
+    slug = slug[:24] or "product"
+    digest = hashlib.sha256(f"{client_name}:{order_id}".encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
+
+
+def _extract_webhook_entity_key(event_type: str, data: dict[str, Any]) -> str | None:
+    approval_id = data.get("approval_id")
+    if isinstance(approval_id, str) and approval_id.strip():
+        return f"approval:{approval_id.strip()}"
+    refund_id = data.get("refund_id")
+    if isinstance(refund_id, str) and refund_id.strip():
+        return f"refund:{refund_id.strip()}"
+    return None
+
+
+class FrontDoor:
+    """Transport-agnostic factory@1.0.0 Front Door.
+
+    Serves both Relay (Milestone 1+) and $PORT HTTP (Final 2 Sandbox) through identical handlers.
+    """
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        store: StateStore,
+        *,
+        order_runner: OrderRunner | None = None,
+        deliver_handler: DeliverHandler | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.order_runner: OrderRunner = order_runner or ContractCheckOrderWorker(config, store)
+        self.deliver_handler = deliver_handler
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        self._deliver_locks: dict[str, asyncio.Lock] = {}
+
+    def _track_task(self, coro: Awaitable[None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def drain_background_tasks(self, timeout: float = 10.0) -> None:
+        """Await all currently scheduled background order tasks (used in tests and shutdown)."""
+        if not self._background_tasks:
+            return
+        tasks = list(self._background_tasks)
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+
+    # ------------------------------------------------------------------
+    # Front Door Tools (factory@1.0.0)
+    # ------------------------------------------------------------------
+    async def describe(self, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return factory@1.0.0 descriptor (deadline <= 5 s)."""
+        result: dict[str, Any] = {
+            "contract_version": CONTRACT_VERSION,
+            "name": self.config.name,
+            "version": self.config.version,
+            "harnesses": list(self.config.harnesses),
+            "models": list(self.config.models),
+        }
+        if self.config.repo_url:
+            result["repo_url"] = self.config.repo_url
+        return result
+
+    async def submit_order(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Accept a new_product or change order (deadline <= 10 s), idempotent on order_id."""
+        if not isinstance(arguments, dict):
+            raise FrontDoorError("invalid_arguments", "submit_order arguments must be an object.")
+
+        order_id = str(arguments.get("order_id") or "").strip()
+        run_id = str(arguments.get("run_id") or "").strip()
+        kind = str(arguments.get("kind") or "").strip()
+        client_name = str(arguments.get("client_name") or "").strip()
+        request_text = str(arguments.get("request_text") or "")
+        virtual_now = str(arguments.get("virtual_now") or "").strip()
+        world = arguments.get("world")
+
+        if not order_id:
+            raise FrontDoorError("invalid_arguments", "order_id is required.")
+        if not run_id:
+            raise FrontDoorError("invalid_arguments", "run_id is required.")
+        if kind not in VALID_ORDER_KINDS:
+            raise FrontDoorError(
+                "invalid_arguments",
+                f"kind must be one of {sorted(VALID_ORDER_KINDS)}, got {kind!r}.",
+            )
+        if not client_name:
+            raise FrontDoorError("invalid_arguments", "client_name is required.")
+        if not isinstance(world, dict):
+            raise FrontDoorError("invalid_arguments", "world object is required.")
+        if not virtual_now:
+            raise FrontDoorError("invalid_arguments", "virtual_now is required.")
+
+        # Idempotent on order_id: return cached first response without side effects.
+        existing = self.store.get_order(order_id)
+        if existing is not None:
+            return dict(existing.submit_response)
+
+        if kind == "new_product":
+            product_id = deterministic_product_id(client_name, order_id)
+        else:
+            incoming_product_id = str(arguments.get("product_id") or "").strip()
+            if not incoming_product_id:
+                raise FrontDoorError(
+                    "invalid_arguments",
+                    "product_id is required when kind='change'.",
+                )
+            product_id = incoming_product_id
+
+        world_mcp_url = str(world.get("mcp_url") or "").strip()
+        submit_response: dict[str, Any] = {
+            "accepted": True,
+            "product_id": product_id,
+            "message": f"Order {order_id} accepted ({kind}) for product {product_id}.",
+        }
+
+        created, record = self.store.create_order_if_absent(
+            order_id=order_id,
+            run_id=run_id,
+            kind=kind,
+            product_id=product_id,
+            client_name=client_name,
+            request_text=request_text,
+            virtual_now=virtual_now,
+            world_mcp_url=world_mcp_url,
+            submit_response=submit_response,
+            initial_state="queued",
+            stage="accepted",
+            note=f"Order accepted ({kind})",
+            release=None,
+        )
+
+        if not created:
+            return dict(record.submit_response)
+
+        self.store.append_ledger_log(
+            run_id=run_id,
+            order_id=order_id,
+            stage="submit_order",
+            status="ok",
+            details={
+                "kind": kind,
+                "product_id": product_id,
+                "client_name": client_name,
+                "virtual_now": virtual_now,
+                "world_mcp_url": world_mcp_url,
+                "world_keys": sorted(world.keys()),
+            },
+        )
+
+        # Schedule background processing immediately so submit_order returns well under 10 s.
+        self._track_task(
+            self.order_runner.process_order(
+                order_id=order_id,
+                run_id=run_id,
+                kind=kind,
+                product_id=product_id,
+                client_name=client_name,
+                request_text=request_text,
+                virtual_now=virtual_now,
+                world=dict(world),
+            )
+        )
+
+        return submit_response
+
+    async def order_status(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return current order state (deadline <= 5 s). release is ALWAYS a string when present."""
+        if not isinstance(arguments, dict):
+            raise FrontDoorError("invalid_arguments", "order_status arguments must be an object.")
+        order_id = str(arguments.get("order_id") or "").strip()
+        if not order_id:
+            raise FrontDoorError("invalid_arguments", "order_id is required.")
+
+        order = self.store.get_order(order_id)
+        if order is None:
+            return {
+                "state": "failed",
+                "stage": "unknown",
+                "note": f"Unknown order_id: {order_id}",
+            }
+
+        response: dict[str, Any] = {"state": order.state}
+        if order.stage:
+            response["stage"] = str(order.stage)
+        if order.note:
+            response["note"] = str(order.note)
+        if order.release is not None:
+            response["release"] = str(order.release)
+        return response
+
+    async def deliver(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Deliver a runtime event to a product, idempotent on request_id."""
+        if not isinstance(arguments, dict):
+            raise FrontDoorError("invalid_arguments", "deliver arguments must be an object.")
+
+        product_id = str(arguments.get("product_id") or "").strip()
+        request_id = str(arguments.get("request_id") or "").strip()
+        kind = str(arguments.get("kind") or "").strip()
+        virtual_now = str(arguments.get("virtual_now") or "").strip()
+        payload = arguments.get("payload")
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise FrontDoorError("invalid_arguments", "payload must be an object.")
+
+        if not product_id:
+            raise FrontDoorError("invalid_arguments", "product_id is required.")
+        if not request_id:
+            raise FrontDoorError("invalid_arguments", "request_id is required.")
+        if not kind:
+            raise FrontDoorError("invalid_arguments", "kind is required.")
+
+        # Fast-path idempotency check before acquiring per-request lock.
+        existing = self.store.get_delivery(request_id)
+        if existing is not None:
+            return dict(existing.response)
+
+        lock = self._deliver_locks.setdefault(request_id, asyncio.Lock())
+        async with lock:
+            existing = self.store.get_delivery(request_id)
+            if existing is not None:
+                return dict(existing.response)
+
+            received_at = utc_now_iso()
+            run_id = self.store.get_product_run_id(product_id) or "synthetic"
+            active_version = self.store.get_product_version(product_id) or "1.0.0"
+
+            raw_ticket_id = payload.get("ticket_id")
+            ticket_id = (
+                raw_ticket_id.strip()
+                if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+                else None
+            )
+
+            # Pin policy_version on ticket acceptance so v1 tickets stay on v1 across v1 -> v2.
+            if ticket_id is not None:
+                served_version = self.store.pin_or_get_ticket_policy(
+                    product_id=product_id,
+                    ticket_id=ticket_id,
+                    default_policy_version=active_version,
+                    first_request_id=request_id,
+                )
+            else:
+                served_version = active_version
+
+            if self.deliver_handler is not None:
+                raw_response = await self.deliver_handler(arguments, served_version)
+                status = str(raw_response.get("status") or "handled")
+                if status not in VALID_DELIVER_STATUSES:
+                    status = "handled"
+                summary = str(raw_response.get("summary") or "")[:MAX_SUMMARY_CHARS]
+                served_by = str(raw_response.get("served_by_version") or served_version)
+                response: dict[str, Any] = {
+                    "request_id": request_id,
+                    "status": status,
+                    "served_by_version": served_by,
+                    "summary": summary,
+                }
+            elif self.config.mode == "contract_check":
+                # In contract_check mode, MUST return a valid handled response even for synthetic
+                # Check contract orders where no product worker booted.
+                summary_parts = [
+                    f"Contract-check handled {kind} for product {product_id}",
+                    f"(request {request_id}) under release {served_version}.",
+                ]
+                if ticket_id:
+                    summary_parts.append(f"ticket_id={ticket_id}")
+                response = {
+                    "request_id": request_id,
+                    "status": "handled",
+                    "served_by_version": served_version,
+                    "summary": " ".join(summary_parts)[:MAX_SUMMARY_CHARS],
+                }
+            else:
+                # Default runtime response when no product worker is bound yet.
+                response = {
+                    "request_id": request_id,
+                    "status": "deferred",
+                    "served_by_version": served_version,
+                    "summary": (
+                        f"No product worker attached for {product_id}; deferred {kind}."
+                    )[:MAX_SUMMARY_CHARS],
+                }
+
+            created, record = self.store.record_delivery_if_absent(
+                request_id=request_id,
+                product_id=product_id,
+                run_id=run_id,
+                kind=kind,
+                virtual_now=virtual_now,
+                ticket_id=ticket_id,
+                policy_version=served_version,
+                response=response,
+            )
+            if not created:
+                return dict(record.response)
+
+            completed_at = utc_now_iso()
+            self.store.append_delivery_log(
+                run_id,
+                {
+                    "request_id": request_id,
+                    "product_id": product_id,
+                    "kind": kind,
+                    "ticket_id": ticket_id,
+                    "served_by_version": response["served_by_version"],
+                    "status": response["status"],
+                    "virtual_now": virtual_now,
+                    "received_at": received_at,
+                    "completed_at": completed_at,
+                    "summary": response["summary"],
+                },
+            )
+            self.store.append_ledger_log(
+                run_id=run_id,
+                stage="deliver",
+                status="ok",
+                started_at=received_at,
+                ended_at=completed_at,
+                details={
+                    "request_id": request_id,
+                    "product_id": product_id,
+                    "kind": kind,
+                    "ticket_id": ticket_id,
+                    "served_by_version": response["served_by_version"],
+                    "deliver_status": response["status"],
+                },
+            )
+            return response
+
+    # ------------------------------------------------------------------
+    # Transport-agnostic dispatchers for call / health / probe / webhook
+    # ------------------------------------------------------------------
+    async def dispatch_call(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        args = arguments if isinstance(arguments, dict) else {}
+        if tool_name == "describe":
+            return await self.describe(args)
+        if tool_name == "submit_order":
+            return await self.submit_order(args)
+        if tool_name == "order_status":
+            return await self.order_status(args)
+        if tool_name == "deliver":
+            return await self.deliver(args)
+        raise UnknownToolError(tool_name)
+
+    async def handle_health(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status": "ok",
+            "contract_version": CONTRACT_VERSION,
+            "name": self.config.name,
+            "version": self.config.version,
+        }
+
+    async def handle_probe(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        result: dict[str, Any] = {"ok": True, "status": "ok"}
+        if isinstance(payload, dict):
+            for key in ("challenge", "nonce", "echo"):
+                val = payload.get(key)
+                if isinstance(val, (str, int, float, bool)):
+                    result[key] = val
+        return result
+
+    async def handle_webhook(
+        self,
+        *,
+        webhook_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Durably persist incoming webhook to SQLite outbox BEFORE replying ok/2xx."""
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        entity_key = _extract_webhook_entity_key(event_type, data)
+        started_at = utc_now_iso()
+
+        is_duplicate, record = self.store.enqueue_webhook(
+            webhook_id=webhook_id,
+            event_type=event_type,
+            payload=payload,
+            run_id=run_id,
+            entity_key=entity_key,
+        )
+        self.store.append_ledger_log(
+            run_id=run_id or "webhooks",
+            stage="webhook_ingest",
+            status="ok",
+            started_at=started_at,
+            ended_at=utc_now_iso(),
+            details=redact_data(
+                {
+                    "webhook_id": webhook_id,
+                    "entity_key": entity_key,
+                    "event_type": event_type,
+                    "duplicate": is_duplicate,
+                    "outbox_id": record.id,
+                }
+            ),
+        )
+        return {
+            "ok": True,
+            "received": True,
+            "duplicate": is_duplicate,
+            "outbox_id": record.id,
+        }

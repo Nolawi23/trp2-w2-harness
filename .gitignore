@@ -1,0 +1,31 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python build & cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Local runtime state, databases, secrets, keys, dev logs, notes
+*.db
+*.db*
+*.sqlite*
+.env
+.env.*
+*.env
+*keys*
+*relay*key*
+*.pem
+*.key
+state/
+logs/
+dev-logs/
+notes/
+.DS_Store

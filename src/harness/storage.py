@@ -1,0 +1,745 @@
+"""Durable SQLite WAL state store and append-only JSONL loggers."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from harness.config import VALID_ORDER_STATES
+from harness.redaction import redact_data
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp with millisecond precision."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _safe_filename(value: str, fallback: str = "default") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
+    return cleaned[:120] if cleaned else fallback
+
+
+@dataclass(slots=True)
+class RelayMessageRecord:
+    message_id: str
+    kind: str
+    status: str
+    output: dict[str, Any] | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True)
+class OrderRecord:
+    order_id: str
+    run_id: str
+    kind: str
+    product_id: str
+    client_name: str
+    request_text: str
+    virtual_now: str
+    world_mcp_url: str
+    state: str
+    stage: str | None
+    note: str | None
+    release: str | None
+    submit_response: dict[str, Any]
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True)
+class DeliveryRecord:
+    request_id: str
+    product_id: str
+    run_id: str
+    kind: str
+    virtual_now: str
+    ticket_id: str | None
+    policy_version: str
+    response: dict[str, Any]
+    created_at: str
+
+
+@dataclass(slots=True)
+class WebhookOutboxRecord:
+    id: int
+    webhook_id: str
+    entity_key: str | None
+    event_type: str
+    run_id: str | None
+    payload: dict[str, Any]
+    status: str
+    received_at: str
+    processed_at: str | None
+
+
+class StateStore:
+    """SQLite WAL durable state + append-only JSONL logs for deliveries, ledger, and envelopes."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        deliveries_dir: Path,
+        ledger_dir: Path,
+        logs_dir: Path,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.deliveries_dir = Path(deliveries_dir)
+        self.ledger_dir = Path(ledger_dir)
+        self.logs_dir = Path(logs_dir)
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.deliveries_dir.mkdir(parents=True, exist_ok=True)
+        self.ledger_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS relay_messages (
+                    message_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output_json TEXT,
+                    error_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    order_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    request_text TEXT NOT NULL,
+                    virtual_now TEXT NOT NULL,
+                    world_mcp_url TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    stage TEXT,
+                    note TEXT,
+                    release TEXT,
+                    submit_response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS products (
+                    product_id TEXT PRIMARY KEY,
+                    run_id TEXT,
+                    active_version TEXT NOT NULL,
+                    latest_order_id TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    request_id TEXT PRIMARY KEY,
+                    product_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    virtual_now TEXT NOT NULL,
+                    ticket_id TEXT,
+                    policy_version TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ticket_policies (
+                    product_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    first_request_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (product_id, ticket_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS webhook_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    webhook_id TEXT NOT NULL UNIQUE,
+                    entity_key TEXT UNIQUE,
+                    event_type TEXT NOT NULL,
+                    run_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    processed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_webhook_outbox_status
+                    ON webhook_outbox(status, id);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def journal_mode(self) -> str:
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else ""
+
+    # ------------------------------------------------------------------
+    # Relay message_id deduplication
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_relay_message(row: sqlite3.Row) -> RelayMessageRecord:
+        return RelayMessageRecord(
+            message_id=row["message_id"],
+            kind=row["kind"],
+            status=row["status"],
+            output=json.loads(row["output_json"]) if row["output_json"] else None,
+            error=json.loads(row["error_json"]) if row["error_json"] else None,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_relay_message(self, message_id: str) -> RelayMessageRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM relay_messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            return self._row_to_relay_message(row) if row else None
+
+    def claim_relay_message(
+        self, message_id: str, kind: str
+    ) -> tuple[bool, RelayMessageRecord | None]:
+        """Atomically claim message_id. Returns (True, None) if new, or (False, existing)."""
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM relay_messages WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return False, self._row_to_relay_message(existing)
+                self._conn.execute(
+                    """
+                    INSERT INTO relay_messages (
+                        message_id, kind, status, output_json, error_json, created_at, updated_at
+                    ) VALUES (?, ?, 'in_flight', NULL, NULL, ?, ?)
+                    """,
+                    (message_id, kind, now, now),
+                )
+                self._conn.execute("COMMIT;")
+                return True, None
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def complete_relay_message(
+        self,
+        message_id: str,
+        *,
+        output: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        output_json = json.dumps(output, ensure_ascii=False) if output is not None else None
+        error_json = json.dumps(error, ensure_ascii=False) if error is not None else None
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE relay_messages
+                SET status = 'completed',
+                    output_json = ?,
+                    error_json = ?,
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (output_json, error_json, now, message_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Orders & Product Versions
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_order(row: sqlite3.Row) -> OrderRecord:
+        return OrderRecord(
+            order_id=row["order_id"],
+            run_id=row["run_id"],
+            kind=row["kind"],
+            product_id=row["product_id"],
+            client_name=row["client_name"],
+            request_text=row["request_text"],
+            virtual_now=row["virtual_now"],
+            world_mcp_url=row["world_mcp_url"],
+            state=row["state"],
+            stage=row["stage"],
+            note=row["note"],
+            release=row["release"],
+            submit_response=json.loads(row["submit_response_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_order(self, order_id: str) -> OrderRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            return self._row_to_order(row) if row else None
+
+    def create_order_if_absent(
+        self,
+        *,
+        order_id: str,
+        run_id: str,
+        kind: str,
+        product_id: str,
+        client_name: str,
+        request_text: str,
+        virtual_now: str,
+        world_mcp_url: str,
+        submit_response: dict[str, Any],
+        initial_state: str = "queued",
+        stage: str | None = "accepted",
+        note: str | None = None,
+        release: str | None = None,
+    ) -> tuple[bool, OrderRecord]:
+        """Atomically insert order_id if absent; returns (created, OrderRecord)."""
+        if initial_state not in VALID_ORDER_STATES:
+            raise ValueError(f"Invalid order state: {initial_state!r}")
+        if release is not None and not isinstance(release, str):
+            raise TypeError(f"release must be a string or None, got {type(release).__name__}")
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return False, self._row_to_order(existing)
+                self._conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_id, run_id, kind, product_id, client_name, request_text,
+                        virtual_now, world_mcp_url, state, stage, note, release,
+                        submit_response_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        order_id,
+                        run_id,
+                        kind,
+                        product_id,
+                        client_name,
+                        request_text,
+                        virtual_now,
+                        world_mcp_url,
+                        initial_state,
+                        stage,
+                        note,
+                        release,
+                        json.dumps(submit_response, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT;")
+                assert row is not None
+                return True, self._row_to_order(row)
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def update_order_status(
+        self,
+        order_id: str,
+        *,
+        state: str,
+        stage: str | None = None,
+        note: str | None = None,
+        release: str | None = None,
+    ) -> OrderRecord:
+        if state not in VALID_ORDER_STATES:
+            raise ValueError(f"Invalid order state: {state!r}")
+        if release is not None and not isinstance(release, str):
+            raise TypeError(f"release must be a string or None, got {type(release).__name__}")
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(f"Order not found: {order_id}")
+                new_stage = stage if stage is not None else existing["stage"]
+                new_note = note if note is not None else existing["note"]
+                new_release = release if release is not None else existing["release"]
+                self._conn.execute(
+                    """
+                    UPDATE orders
+                    SET state = ?, stage = ?, note = ?, release = ?, updated_at = ?
+                    WHERE order_id = ?
+                    """,
+                    (state, new_stage, new_note, new_release, now, order_id),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT;")
+                assert row is not None
+                return self._row_to_order(row)
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def set_product_version(
+        self,
+        product_id: str,
+        version: str,
+        *,
+        run_id: str | None = None,
+        order_id: str | None = None,
+    ) -> None:
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("version must be a non-empty string")
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO products (product_id, run_id, active_version, latest_order_id, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(product_id) DO UPDATE SET
+                    run_id = COALESCE(excluded.run_id, products.run_id),
+                    active_version = excluded.active_version,
+                    latest_order_id = COALESCE(excluded.latest_order_id, products.latest_order_id),
+                    updated_at = excluded.updated_at
+                """,
+                (product_id, run_id, version, order_id, now),
+            )
+
+    def get_product_version(self, product_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active_version FROM products WHERE product_id = ?",
+                (product_id,),
+            ).fetchone()
+            return str(row["active_version"]) if row else None
+
+    def get_product_run_id(self, product_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id FROM products WHERE product_id = ?",
+                (product_id,),
+            ).fetchone()
+            return str(row["run_id"]) if row and row["run_id"] else None
+
+    # ------------------------------------------------------------------
+    # Per-ticket policy_version pinning across v1 -> v2
+    # ------------------------------------------------------------------
+    def pin_or_get_ticket_policy(
+        self,
+        *,
+        product_id: str,
+        ticket_id: str,
+        default_policy_version: str,
+        first_request_id: str,
+    ) -> str:
+        """Pin policy_version when a ticket is first accepted; return pinned version thereafter."""
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    """
+                    SELECT policy_version FROM ticket_policies
+                    WHERE product_id = ? AND ticket_id = ?
+                    """,
+                    (product_id, ticket_id),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return str(existing["policy_version"])
+                self._conn.execute(
+                    """
+                    INSERT INTO ticket_policies (
+                        product_id, ticket_id, policy_version, first_request_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (product_id, ticket_id, default_policy_version, first_request_id, now),
+                )
+                self._conn.execute("COMMIT;")
+                return default_policy_version
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def get_ticket_policy(self, product_id: str, ticket_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT policy_version FROM ticket_policies
+                WHERE product_id = ? AND ticket_id = ?
+                """,
+                (product_id, ticket_id),
+            ).fetchone()
+            return str(row["policy_version"]) if row else None
+
+    # ------------------------------------------------------------------
+    # Delivery request_id deduplication
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_delivery(row: sqlite3.Row) -> DeliveryRecord:
+        return DeliveryRecord(
+            request_id=row["request_id"],
+            product_id=row["product_id"],
+            run_id=row["run_id"],
+            kind=row["kind"],
+            virtual_now=row["virtual_now"],
+            ticket_id=row["ticket_id"],
+            policy_version=row["policy_version"],
+            response=json.loads(row["response_json"]),
+            created_at=row["created_at"],
+        )
+
+    def get_delivery(self, request_id: str) -> DeliveryRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM deliveries WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            return self._row_to_delivery(row) if row else None
+
+    def record_delivery_if_absent(
+        self,
+        *,
+        request_id: str,
+        product_id: str,
+        run_id: str,
+        kind: str,
+        virtual_now: str,
+        ticket_id: str | None,
+        policy_version: str,
+        response: dict[str, Any],
+    ) -> tuple[bool, DeliveryRecord]:
+        """Atomically store delivery response for request_id; returns (created, DeliveryRecord)."""
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return False, self._row_to_delivery(existing)
+                self._conn.execute(
+                    """
+                    INSERT INTO deliveries (
+                        request_id, product_id, run_id, kind, virtual_now,
+                        ticket_id, policy_version, response_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        request_id,
+                        product_id,
+                        run_id,
+                        kind,
+                        virtual_now,
+                        ticket_id,
+                        policy_version,
+                        json.dumps(response, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT;")
+                assert row is not None
+                return True, self._row_to_delivery(row)
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Durable Webhook Outbox (dedupe on webhook-id AND approval_id/refund_id)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_webhook(row: sqlite3.Row) -> WebhookOutboxRecord:
+        return WebhookOutboxRecord(
+            id=int(row["id"]),
+            webhook_id=row["webhook_id"],
+            entity_key=row["entity_key"],
+            event_type=row["event_type"],
+            run_id=row["run_id"],
+            payload=json.loads(row["payload_json"]),
+            status=row["status"],
+            received_at=row["received_at"],
+            processed_at=row["processed_at"],
+        )
+
+    def enqueue_webhook(
+        self,
+        *,
+        webhook_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        run_id: str | None = None,
+        entity_key: str | None = None,
+    ) -> tuple[bool, WebhookOutboxRecord]:
+        """Persist webhook durably before replying ok.
+
+        Deduplicates on BOTH webhook_id AND entity_key (e.g. approval:<id> or refund:<id>).
+        Returns (is_duplicate, record).
+        """
+        now = utc_now_iso()
+        redacted_payload = redact_data(payload)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM webhook_outbox WHERE webhook_id = ?",
+                    (webhook_id,),
+                ).fetchone()
+                if existing is None and entity_key is not None:
+                    existing = self._conn.execute(
+                        "SELECT * FROM webhook_outbox WHERE entity_key = ?",
+                        (entity_key,),
+                    ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return True, self._row_to_webhook(existing)
+
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO webhook_outbox (
+                        webhook_id, entity_key, event_type, run_id, payload_json,
+                        status, received_at, processed_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)
+                    """,
+                    (
+                        webhook_id,
+                        entity_key,
+                        event_type,
+                        run_id,
+                        json.dumps(redacted_payload, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM webhook_outbox WHERE id = ?",
+                    (cursor.lastrowid,),
+                ).fetchone()
+                self._conn.execute("COMMIT;")
+                assert row is not None
+                return False, self._row_to_webhook(row)
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def list_pending_webhooks(self, limit: int = 50) -> list[WebhookOutboxRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM webhook_outbox
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_webhook(r) for r in rows]
+
+    def mark_webhook_processed(self, outbox_id: int, status: str = "processed") -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET status = ?, processed_at = ?
+                WHERE id = ?
+                """,
+                (status, now, outbox_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Append-only JSONL logs
+    # ------------------------------------------------------------------
+    def _append_jsonl(self, path: Path, record: dict[str, Any]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(redact_data(record), ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+        return path
+
+    def append_delivery_log(self, run_id: str, entry: dict[str, Any]) -> Path:
+        filename = f"{_safe_filename(run_id, fallback='synthetic')}.jsonl"
+        return self._append_jsonl(self.deliveries_dir / filename, entry)
+
+    def append_ledger_log(
+        self,
+        *,
+        run_id: str,
+        stage: str,
+        status: str,
+        order_id: str | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        duration_ms: int | None = None,
+        details: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> Path:
+        now = utc_now_iso()
+        record: dict[str, Any] = {
+            "timestamp": now,
+            "run_id": run_id,
+            "order_id": order_id,
+            "stage": stage,
+            "status": status,
+            "started_at": started_at or now,
+            "ended_at": ended_at or now,
+            "duration_ms": duration_ms if duration_ms is not None else 0,
+            "details": details or {},
+        }
+        if error is not None:
+            record["error"] = error
+        filename = f"{_safe_filename(run_id, fallback='synthetic')}.jsonl"
+        return self._append_jsonl(self.ledger_dir / filename, record)
+
+    def append_relay_envelope_log(self, entry: dict[str, Any]) -> Path:
+        payload = {"timestamp": utc_now_iso(), **entry}
+        return self._append_jsonl(self.logs_dir / "relay-envelopes.jsonl", payload)
