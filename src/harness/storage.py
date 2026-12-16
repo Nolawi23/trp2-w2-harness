@@ -166,7 +166,7 @@ class StateStore:
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
-                    order_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
                     run_id TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     product_id TEXT NOT NULL,
@@ -180,8 +180,12 @@ class StateStore:
                     release TEXT,
                     submit_response_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, order_id)
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_orders_order_id
+                    ON orders(order_id, created_at);
 
                 CREATE TABLE IF NOT EXISTS products (
                     product_id TEXT PRIMARY KEY,
@@ -192,7 +196,7 @@ class StateStore:
                 );
 
                 CREATE TABLE IF NOT EXISTS deliveries (
-                    request_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL,
                     product_id TEXT NOT NULL,
                     run_id TEXT NOT NULL,
                     kind TEXT NOT NULL,
@@ -200,7 +204,8 @@ class StateStore:
                     ticket_id TEXT,
                     policy_version TEXT NOT NULL,
                     response_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (product_id, request_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS ticket_policies (
@@ -214,21 +219,23 @@ class StateStore:
 
                 CREATE TABLE IF NOT EXISTS webhook_outbox (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    webhook_id TEXT NOT NULL UNIQUE,
-                    entity_key TEXT UNIQUE,
+                    webhook_id TEXT NOT NULL,
+                    entity_key TEXT,
                     event_type TEXT NOT NULL,
-                    run_id TEXT,
+                    run_id TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     status TEXT NOT NULL,
                     received_at TEXT NOT NULL,
-                    processed_at TEXT
+                    processed_at TEXT,
+                    UNIQUE (run_id, webhook_id),
+                    UNIQUE (run_id, entity_key)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_webhook_outbox_status
-                    ON webhook_outbox(status, id);
+                    ON webhook_outbox(status, run_id, id);
 
                 CREATE TABLE IF NOT EXISTS pending_approvals (
-                    approval_id TEXT PRIMARY KEY,
+                    approval_id TEXT NOT NULL,
                     product_id TEXT NOT NULL,
                     run_id TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,
@@ -241,11 +248,12 @@ class StateStore:
                     rules_json TEXT NOT NULL,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    decided_at TEXT
+                    decided_at TEXT,
+                    PRIMARY KEY (run_id, approval_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_pending_approvals_ticket
-                    ON pending_approvals(ticket_id);
+                    ON pending_approvals(run_id, ticket_id);
 
                 CREATE TABLE IF NOT EXISTS ticket_decisions (
                     product_id TEXT NOT NULL,
@@ -370,12 +378,18 @@ class StateStore:
             updated_at=row["updated_at"],
         )
 
-    def get_order(self, order_id: str) -> OrderRecord | None:
+    def get_order(self, order_id: str, *, run_id: str | None = None) -> OrderRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM orders WHERE order_id = ?",
-                (order_id,),
-            ).fetchone()
+            if run_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM orders WHERE run_id = ? AND order_id = ?",
+                    (run_id, order_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (order_id,),
+                ).fetchone()
             return self._row_to_order(row) if row else None
 
     def list_incomplete_orders(self) -> list[OrderRecord]:
@@ -406,7 +420,7 @@ class StateStore:
         note: str | None = None,
         release: str | None = None,
     ) -> tuple[bool, OrderRecord]:
-        """Atomically insert order_id if absent; returns (created, OrderRecord)."""
+        """Atomically insert (run_id, order_id) if absent; returns (created, OrderRecord)."""
         if initial_state not in VALID_ORDER_STATES:
             raise ValueError(f"Invalid order state: {initial_state!r}")
         if release is not None and not isinstance(release, str):
@@ -416,8 +430,8 @@ class StateStore:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 existing = self._conn.execute(
-                    "SELECT * FROM orders WHERE order_id = ?",
-                    (order_id,),
+                    "SELECT * FROM orders WHERE run_id = ? AND order_id = ?",
+                    (run_id, order_id),
                 ).fetchone()
                 if existing is not None:
                     self._conn.execute("COMMIT;")
@@ -449,8 +463,8 @@ class StateStore:
                     ),
                 )
                 row = self._conn.execute(
-                    "SELECT * FROM orders WHERE order_id = ?",
-                    (order_id,),
+                    "SELECT * FROM orders WHERE run_id = ? AND order_id = ?",
+                    (run_id, order_id),
                 ).fetchone()
                 self._conn.execute("COMMIT;")
                 assert row is not None
@@ -464,6 +478,7 @@ class StateStore:
         order_id: str,
         *,
         state: str,
+        run_id: str | None = None,
         stage: str | None = None,
         note: str | None = None,
         release: str | None = None,
@@ -476,12 +491,19 @@ class StateStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                existing = self._conn.execute(
-                    "SELECT * FROM orders WHERE order_id = ?",
-                    (order_id,),
-                ).fetchone()
+                if run_id is not None:
+                    existing = self._conn.execute(
+                        "SELECT * FROM orders WHERE run_id = ? AND order_id = ?",
+                        (run_id, order_id),
+                    ).fetchone()
+                else:
+                    existing = self._conn.execute(
+                        "SELECT * FROM orders WHERE order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        (order_id,),
+                    ).fetchone()
                 if existing is None:
-                    raise KeyError(f"Order not found: {order_id}")
+                    raise KeyError(f"Order not found: {order_id} (run_id={run_id})")
+                target_run_id = str(existing["run_id"])
                 new_stage = stage if stage is not None else existing["stage"]
                 new_note = note if note is not None else existing["note"]
                 new_release = release if release is not None else existing["release"]
@@ -489,13 +511,13 @@ class StateStore:
                     """
                     UPDATE orders
                     SET state = ?, stage = ?, note = ?, release = ?, updated_at = ?
-                    WHERE order_id = ?
+                    WHERE run_id = ? AND order_id = ?
                     """,
-                    (state, new_stage, new_note, new_release, now, order_id),
+                    (state, new_stage, new_note, new_release, now, target_run_id, order_id),
                 )
                 row = self._conn.execute(
-                    "SELECT * FROM orders WHERE order_id = ?",
-                    (order_id,),
+                    "SELECT * FROM orders WHERE run_id = ? AND order_id = ?",
+                    (target_run_id, order_id),
                 ).fetchone()
                 self._conn.execute("COMMIT;")
                 assert row is not None
@@ -613,12 +635,20 @@ class StateStore:
             created_at=row["created_at"],
         )
 
-    def get_delivery(self, request_id: str) -> DeliveryRecord | None:
+    def get_delivery(
+        self, request_id: str, *, product_id: str | None = None
+    ) -> DeliveryRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM deliveries WHERE request_id = ?",
-                (request_id,),
-            ).fetchone()
+            if product_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE product_id = ? AND request_id = ?",
+                    (product_id, request_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE request_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (request_id,),
+                ).fetchone()
             return self._row_to_delivery(row) if row else None
 
     def record_delivery_if_absent(
@@ -633,14 +663,14 @@ class StateStore:
         policy_version: str,
         response: dict[str, Any],
     ) -> tuple[bool, DeliveryRecord]:
-        """Atomically store delivery response for request_id; returns (created, DeliveryRecord)."""
+        """Atomically store delivery response for (product_id, request_id); returns (created, DeliveryRecord)."""
         now = utc_now_iso()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 existing = self._conn.execute(
-                    "SELECT * FROM deliveries WHERE request_id = ?",
-                    (request_id,),
+                    "SELECT * FROM deliveries WHERE product_id = ? AND request_id = ?",
+                    (product_id, request_id),
                 ).fetchone()
                 if existing is not None:
                     self._conn.execute("COMMIT;")
@@ -665,8 +695,8 @@ class StateStore:
                     ),
                 )
                 row = self._conn.execute(
-                    "SELECT * FROM deliveries WHERE request_id = ?",
-                    (request_id,),
+                    "SELECT * FROM deliveries WHERE product_id = ? AND request_id = ?",
+                    (product_id, request_id),
                 ).fetchone()
                 self._conn.execute("COMMIT;")
                 assert row is not None
@@ -676,7 +706,7 @@ class StateStore:
                 raise
 
     # ------------------------------------------------------------------
-    # Durable Webhook Outbox (dedupe on webhook-id AND approval_id/refund_id)
+    # Durable Webhook Outbox (dedupe on (run_id, webhook-id) AND (run_id, approval_id/refund_id))
     # ------------------------------------------------------------------
     @staticmethod
     def _row_to_webhook(row: sqlite3.Row) -> WebhookOutboxRecord:
@@ -703,22 +733,23 @@ class StateStore:
     ) -> tuple[bool, WebhookOutboxRecord]:
         """Persist webhook durably before replying ok.
 
-        Deduplicates on BOTH webhook_id AND entity_key (e.g. approval:<id> or refund:<id>).
+        Deduplicates on BOTH (run_id, webhook_id) AND (run_id, entity_key).
         Returns (is_duplicate, record).
         """
         now = utc_now_iso()
+        norm_run_id = (run_id or "default").strip() or "default"
         redacted_payload = redact_data(payload)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 existing = self._conn.execute(
-                    "SELECT * FROM webhook_outbox WHERE webhook_id = ?",
-                    (webhook_id,),
+                    "SELECT * FROM webhook_outbox WHERE run_id = ? AND webhook_id = ?",
+                    (norm_run_id, webhook_id),
                 ).fetchone()
                 if existing is None and entity_key is not None:
                     existing = self._conn.execute(
-                        "SELECT * FROM webhook_outbox WHERE entity_key = ?",
-                        (entity_key,),
+                        "SELECT * FROM webhook_outbox WHERE run_id = ? AND entity_key = ?",
+                        (norm_run_id, entity_key),
                     ).fetchone()
                 if existing is not None:
                     self._conn.execute("COMMIT;")
@@ -735,7 +766,7 @@ class StateStore:
                         webhook_id,
                         entity_key,
                         event_type,
-                        run_id,
+                        norm_run_id,
                         json.dumps(redacted_payload, ensure_ascii=False),
                         now,
                     ),
@@ -751,17 +782,30 @@ class StateStore:
                 self._conn.execute("ROLLBACK;")
                 raise
 
-    def list_pending_webhooks(self, limit: int = 50) -> list[WebhookOutboxRecord]:
+    def list_pending_webhooks(
+        self, limit: int = 50, *, run_id: str | None = None
+    ) -> list[WebhookOutboxRecord]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM webhook_outbox
-                WHERE status = 'pending'
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if run_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM webhook_outbox
+                    WHERE status = 'pending' AND run_id = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (run_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM webhook_outbox
+                    WHERE status = 'pending'
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             return [self._row_to_webhook(r) for r in rows]
 
     def mark_webhook_processed(self, outbox_id: int, status: str = "processed") -> None:
@@ -839,44 +883,77 @@ class StateStore:
                 ),
             )
             row = self._conn.execute(
-                "SELECT * FROM pending_approvals WHERE approval_id = ?",
-                (approval_id,),
+                "SELECT * FROM pending_approvals WHERE run_id = ? AND approval_id = ?",
+                (run_id, approval_id),
             ).fetchone()
             assert row is not None
             return self._row_to_pending_approval(row)
 
-    def get_pending_approval(self, approval_id: str) -> PendingApprovalRecord | None:
+    def get_pending_approval(
+        self, approval_id: str, *, run_id: str | None = None
+    ) -> PendingApprovalRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM pending_approvals WHERE approval_id = ?",
-                (approval_id,),
-            ).fetchone()
+            if run_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM pending_approvals WHERE run_id = ? AND approval_id = ?",
+                    (run_id, approval_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM pending_approvals WHERE approval_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (approval_id,),
+                ).fetchone()
             return self._row_to_pending_approval(row) if row else None
 
-    def find_pending_approval_by_subject(self, subject: str) -> PendingApprovalRecord | None:
+    def find_pending_approval_by_subject(
+        self, subject: str, *, run_id: str | None = None
+    ) -> PendingApprovalRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM pending_approvals
-                WHERE ticket_id = ? OR order_id = ?
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (subject, subject),
-            ).fetchone()
+            if run_id is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE run_id = ? AND (ticket_id = ? OR order_id = ?)
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (run_id, subject, subject),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE ticket_id = ? OR order_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (subject, subject),
+                ).fetchone()
             return self._row_to_pending_approval(row) if row else None
 
-    def mark_approval_decided(self, approval_id: str, status: str) -> None:
+    def mark_approval_decided(
+        self, approval_id: str, status: str, *, run_id: str | None = None
+    ) -> None:
         now = utc_now_iso()
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE pending_approvals
-                SET status = ?, decided_at = ?
-                WHERE approval_id = ?
-                """,
-                (status, now, approval_id),
-            )
+            if run_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET status = ?, decided_at = ?
+                    WHERE run_id = ? AND approval_id = ?
+                    """,
+                    (status, now, run_id, approval_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET status = ?, decided_at = ?
+                    WHERE approval_id = ?
+                    """,
+                    (status, now, approval_id),
+                )
 
     @staticmethod
     def _row_to_ticket_decision(row: sqlite3.Row) -> TicketDecisionRecord:

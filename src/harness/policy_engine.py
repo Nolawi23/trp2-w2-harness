@@ -96,10 +96,79 @@ class PolicyConfig:
     gift_credit_gets_late_bonus: bool = False  # Default: +10% applies to R2 late returns only
     incomplete_deduction_pct: Decimal = Decimal("0.15")
     approval_limit_cents: int = 25_000
+    approval_limit_inclusive_no_approval: bool = True  # True: <= limit needs no approval (> limit needs approval)
+    r6_cap_after_label: bool = True  # True: min(principal - label, remaining) ($100 on HO-119); False: min(principal, remaining) - label ($92)
     max_returns_90d: int = 3
     approval_channel: str = "refund-approvals"  # Always WITHOUT '#'
     rejected_approval_action: str = "with_person"  # Default: escalate rejected approvals to person
     signature: str = "Halden Trail Support"
+
+    def needs_approval(self, amount_cents: int) -> bool:
+        if self.approval_limit_inclusive_no_approval:
+            return amount_cents > self.approval_limit_cents
+        return amount_cents >= self.approval_limit_cents
+
+    def with_overrides(self, overrides: dict[str, Any]) -> PolicyConfig:
+        """Return a new PolicyConfig with Hold-Gate / runtime config overrides applied."""
+        if not overrides:
+            return self
+        kwargs: dict[str, Any] = {
+            "version": self.version,
+            "standard_return_days": self.standard_return_days,
+            "late_return_max_days": self.late_return_max_days,
+            "defect_warranty_days": self.defect_warranty_days,
+            "holiday_window_enabled": self.holiday_window_enabled,
+            "holiday_start_mmdd": self.holiday_start_mmdd,
+            "holiday_end_mmdd": self.holiday_end_mmdd,
+            "holiday_return_days": self.holiday_return_days,
+            "label_fee_cents": self.label_fee_cents,
+            "late_credit_bonus_pct": self.late_credit_bonus_pct,
+            "gift_credit_gets_late_bonus": self.gift_credit_gets_late_bonus,
+            "incomplete_deduction_pct": self.incomplete_deduction_pct,
+            "approval_limit_cents": self.approval_limit_cents,
+            "approval_limit_inclusive_no_approval": self.approval_limit_inclusive_no_approval,
+            "r6_cap_after_label": self.r6_cap_after_label,
+            "max_returns_90d": self.max_returns_90d,
+            "approval_channel": self.approval_channel,
+            "rejected_approval_action": self.rejected_approval_action,
+            "signature": self.signature,
+        }
+        bool_fields = {
+            "holiday_window_enabled",
+            "gift_credit_gets_late_bonus",
+            "approval_limit_inclusive_no_approval",
+            "r6_cap_after_label",
+        }
+        int_fields = {
+            "standard_return_days",
+            "late_return_max_days",
+            "defect_warranty_days",
+            "holiday_return_days",
+            "label_fee_cents",
+            "approval_limit_cents",
+            "max_returns_90d",
+        }
+        decimal_fields = {"late_credit_bonus_pct", "incomplete_deduction_pct"}
+        str_fields = {"version", "approval_channel", "rejected_approval_action", "signature"}
+
+        for key, val in overrides.items():
+            if key in bool_fields:
+                if not isinstance(val, bool):
+                    raise ValueError(f"Override {key!r} must be a bool, got {type(val).__name__}")
+                kwargs[key] = val
+            elif key in int_fields:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"Override {key!r} must be an int, got {type(val).__name__}")
+                kwargs[key] = val
+            elif key in decimal_fields:
+                kwargs[key] = Decimal(str(val))
+            elif key in str_fields:
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"Override {key!r} must be a non-empty string")
+                kwargs[key] = val.strip().lstrip("#") if key == "approval_channel" else val.strip()
+            else:
+                raise ValueError(f"Unknown PolicyConfig override key: {key!r}")
+        return PolicyConfig(**kwargs)
 
     @classmethod
     def v1(cls) -> PolicyConfig:
@@ -183,13 +252,15 @@ class PolicyConfig:
                 holiday_return_days=v2_default.holiday_return_days,
                 label_fee_cents=v2_default.label_fee_cents,
                 late_credit_bonus_pct=v2_default.late_credit_bonus_pct,
-                gift_credit_gets_late_bonus=v2_default.gift_credit_gets_late_bonus,
-                incomplete_deduction_pct=v2_default.incomplete_deduction_pct,
+                gift_credit_gets_late_bonus=base.gift_credit_gets_late_bonus,
+                incomplete_deduction_pct=base.incomplete_deduction_pct,
                 approval_limit_cents=v2_default.approval_limit_cents,
-                max_returns_90d=v2_default.max_returns_90d,
-                approval_channel=v2_default.approval_channel,
-                rejected_approval_action=v2_default.rejected_approval_action,
-                signature=v2_default.signature,
+                approval_limit_inclusive_no_approval=base.approval_limit_inclusive_no_approval,
+                r6_cap_after_label=base.r6_cap_after_label,
+                max_returns_90d=base.max_returns_90d,
+                approval_channel=base.approval_channel,
+                rejected_approval_action=base.rejected_approval_action,
+                signature=base.signature,
             )
 
         return cls(
@@ -206,6 +277,8 @@ class PolicyConfig:
             gift_credit_gets_late_bonus=base.gift_credit_gets_late_bonus,
             incomplete_deduction_pct=base.incomplete_deduction_pct,
             approval_limit_cents=approval_limit,
+            approval_limit_inclusive_no_approval=base.approval_limit_inclusive_no_approval,
+            r6_cap_after_label=base.r6_cap_after_label,
             max_returns_90d=base.max_returns_90d,
             approval_channel=base.approval_channel,
             rejected_approval_action=base.rejected_approval_action,
@@ -434,7 +507,7 @@ class PolicyEngine:
             if refund_cap <= 0:
                 return _already_refunded_decision(policy, item_name, days, line_id)
 
-            needs_approval = refund_cap > policy.approval_limit_cents
+            needs_approval = policy.needs_approval(refund_cap)
             if inp.declined_replacement or (line is not None and not line.in_stock):
                 if needs_approval:
                     rules.append("R10")
@@ -574,13 +647,10 @@ class PolicyEngine:
             rules.append("R7")
 
         # --------------------------------------------------------------
-        # R6: Cap against remaining paid amount on returned item(s)
+        # R6: Zero remaining balance -> already refunded in full
         # --------------------------------------------------------------
         if effective_remaining <= 0:
             return _already_refunded_decision(policy, item_name, days, line_id)
-        if principal_cents > effective_remaining:
-            principal_cents = effective_remaining
-            rules.append("R6")
 
         # --------------------------------------------------------------
         # Window evaluation using virtual_now (day 0 = delivery date)
@@ -614,9 +684,23 @@ class PolicyEngine:
                 line_id=line_id,
             )
 
-        # Customer-fault return -> R5 deducts $8 label fee once per return
+        # Customer-fault return -> R5 deducts $8 label fee once per return, and R6 caps against remaining.
+        # Default (r6_cap_after_label=True): deduct label fee first, then cap final amount at remaining
+        # (e.g. $150 paid, $50 already refunded -> min($150 - $8, $100) = $100).
+        # Alternate (r6_cap_after_label=False): cap at remaining first, then deduct label ($100 - $8 = $92).
         label_fee = policy.label_fee_cents
-        net_after_label = max(0, principal_cents - label_fee)
+        if policy.r6_cap_after_label:
+            raw_after_label = max(0, principal_cents - label_fee)
+            if raw_after_label > effective_remaining:
+                net_after_label = effective_remaining
+                rules.append("R6")
+            else:
+                net_after_label = raw_after_label
+        else:
+            if principal_cents > effective_remaining:
+                principal_cents = effective_remaining
+                rules.append("R6")
+            net_after_label = max(0, principal_cents - label_fee)
         is_late = days is not None and days > full_refund_window
 
         # --------------------------------------------------------------
@@ -629,7 +713,7 @@ class PolicyEngine:
                     Decimal(credit_cents) * (Decimal("1") + policy.late_credit_bonus_pct)
                 )
             rules.extend(["R8", "R5"])
-            needs_approval = credit_cents > policy.approval_limit_cents
+            needs_approval = policy.needs_approval(credit_cents)
             if needs_approval:
                 rules.append("R10")
             msg = (
@@ -668,7 +752,7 @@ class PolicyEngine:
                     Decimal(credit_cents) * (Decimal("1") + policy.late_credit_bonus_pct)
                 )
             rules.extend(["R2", "R5"])
-            needs_approval = credit_cents > policy.approval_limit_cents
+            needs_approval = policy.needs_approval(credit_cents)
 
             if inp.intent == "exchange":
                 msg = (
@@ -779,7 +863,7 @@ class PolicyEngine:
             )
 
         rules.extend(["R1", "R5"])
-        needs_approval = net_after_label > policy.approval_limit_cents
+        needs_approval = policy.needs_approval(net_after_label)
         if needs_approval:
             rules.append("R10")
 

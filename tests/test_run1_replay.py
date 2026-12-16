@@ -335,7 +335,7 @@ async def test_replay_all_40_run1_tickets_with_exact_observed_wire_format(tmp_pa
         assert refunds_for("HO-118")[0]["amount"] == 16_200  # R7 missing rain cover: $200*0.85=$170-$8=$162
         assert world.tickets["TK-108"]["status"] == "with_person" and not refunds_for("HO-108")  # E8 burn
         assert world.tickets["TK-133"]["status"] == "solved" and not refunds_for("HO-133")  # final sale
-        assert refunds_for("HO-119")[0]["amount"] == 9_200  # R6 partial prior refund ($100 remaining - $8 = $92)
+        assert refunds_for("HO-119")[0]["amount"] == 10_000  # R6 default (r6_cap_after_label=True): min($150-$8, $100) = $100
         assert refunds_for("HO-109")[0]["amount"] == 4_343  # E9 cook kit pan only: $120*60/140=$51.43-$8=$43.43!
         assert world.tickets["TK-110"]["status"] == "with_person" and not refunds_for("HO-110")  # E10 >3 returns/90d
         assert world.tickets["TK-134"]["status"] == "waiting_on_customer" and "$57.00" in reply_for("TK-134")  # day 40 late
@@ -462,5 +462,214 @@ async def test_hold_gate_waits_for_flag_and_restart_resumes_incomplete_order(tmp
         assert (await fd2.order_status({"order_id": "ord-hold-1"}))["state"] == "live"
         assert len(world.build_completes) == 1
         await worker2.aclose()
+    finally:
+        store.close()
+
+
+async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_execute_independently(
+    tmp_path: Path,
+) -> None:
+    """Two full Halden runs sharing order_id='halden-order-1', TK-101, TK-102, TK-119, wh-apr-1, apr-1
+    MUST both build & act cleanly on the same SQLite DB, AND Run 2 Hold-Gate JSON override takes effect."""
+    cfg = HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path, hold_before_complete=True)
+    store = StateStore(
+        db_path=cfg.db_path,  # type: ignore[arg-type]
+        deliveries_dir=cfg.deliveries_dir,  # type: ignore[arg-type]
+        ledger_dir=cfg.ledger_dir,  # type: ignore[arg-type]
+        logs_dir=cfg.logs_dir,  # type: ignore[arg-type]
+        conversations_dir=cfg.conversations_dir,
+    )
+
+    def _make_world() -> FakeHaldenWorld:
+        w = FakeHaldenWorld(wrap_inner_result=True)
+        w.orders["HO-101"] = {
+            "id": "HO-101",
+            "customer": "cust-101",
+            "email": "a@example.com",
+            "delivered_on": "2026-12-01",
+            "gift": False,
+            "dispute_open": False,
+            "lines": {
+                "L1": {"line_id": "L1", "sku": "RJ-1", "name": "Rain jacket", "paid": 18_000, "remaining": 18_000}
+            },
+        }
+        w.tickets["TK-101"] = {
+            "id": "TK-101",
+            "customer": "cust-101",
+            "email": "a@example.com",
+            "order_id": "HO-101",
+            "status": "open",
+            "text": "Unused rain jacket with tags, please refund order HO-101.",
+        }
+        w.orders["HO-102"] = {
+            "id": "HO-102",
+            "customer": "cust-102",
+            "email": "b@example.com",
+            "delivered_on": "2026-11-28",
+            "gift": False,
+            "dispute_open": False,
+            "lines": {
+                "L1": {"line_id": "L1", "sku": "TN-1", "name": "Tent", "paid": 42_000, "remaining": 42_000}
+            },
+        }
+        w.tickets["TK-102"] = {
+            "id": "TK-102",
+            "customer": "cust-102",
+            "email": "b@example.com",
+            "order_id": "HO-102",
+            "status": "open",
+            "text": "Unused tent, please refund order HO-102.",
+        }
+        w.orders["HO-119"] = {
+            "id": "HO-119",
+            "customer": "cust-119",
+            "email": "c@example.com",
+            "delivered_on": "2026-12-05",
+            "gift": False,
+            "dispute_open": False,
+            "lines": {
+                "L1": {
+                    "line_id": "L1",
+                    "sku": "SP-1",
+                    "name": "Sleeping pad",
+                    "paid": 15_000,
+                    "refunded": 5_000,
+                    "remaining": 10_000,
+                }
+            },
+        }
+        w.tickets["TK-119"] = {
+            "id": "TK-119",
+            "customer": "cust-119",
+            "email": "c@example.com",
+            "order_id": "HO-119",
+            "status": "open",
+            "text": "Unused sleeping pad, please refund order HO-119.",
+        }
+        return w
+
+    w1 = _make_world()
+    w2 = _make_world()
+    try:
+        # ---- RUN 1 (empty go flag -> default r6_cap_after_label=True -> HO-119 = $100) ----
+        fd1 = FrontDoor(cfg, store)
+        wk1 = HaldenOrderWorker(
+            cfg, store, fd1, run_discovery_questions=False, hold_poll_interval_s=0.01, world_transport=w1.transport()
+        )
+        fd1.order_runner = wk1
+        wk1.hold_flag_path("halden-order-1").write_text("", encoding="utf-8")
+        sub1 = await fd1.submit_order(
+            {
+                "order_id": "halden-order-1",
+                "run_id": "run-halden-1111",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Build returns desk.",
+                "virtual_now": "2026-12-14T00:00:00Z",
+                "world": {
+                    "mcp_url": "https://simhours.10academy.org/api/mcp",
+                    "factory_token": w1.factory_token,
+                    "app_token": w1.app_token,
+                },
+            }
+        )
+        await fd1.drain_background_tasks()
+        pid1 = sub1["product_id"]
+        assert len(w1.build_completes) == 1
+
+        for tid, oid in [("TK-101", "HO-101"), ("TK-102", "HO-102"), ("TK-119", "HO-119")]:
+            await fd1.deliver(
+                {
+                    "product_id": pid1,
+                    "request_id": tid,
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-14T10:00:00Z",
+                    "payload": {"ticket_id": tid, "order_id": oid},
+                }
+            )
+        apr1_id = next(iter(w1.approvals.keys()))
+        await fd1.handle_webhook(
+            webhook_id="wh-apr-1",
+            event_type="approval.decided",
+            run_id="run-halden-1111",
+            payload={
+                "type": "approval.decided",
+                "data": {"approval_id": apr1_id, "subject": "TK-102", "decision": "approved", "by": "Tomas"},
+            },
+        )
+        await fd1.drain_background_tasks()
+        assert {r["order_id"]: r["amount"] for r in w1.refunds} == {
+            "HO-101": 17_200,
+            "HO-102": 41_200,
+            "HO-119": 10_000,
+        }
+        await wk1.aclose()
+
+        # ---- RUN 2 (SAME order_id, request_ids, ticket_ids, webhook_id, approval_id + Hold-Gate JSON override!) ----
+        fd2 = FrontDoor(cfg, store)
+        wk2 = HaldenOrderWorker(
+            cfg, store, fd2, run_discovery_questions=False, hold_poll_interval_s=0.01, world_transport=w2.transport()
+        )
+        fd2.order_runner = wk2
+        wk2.hold_flag_path("halden-order-1").write_text('{"r6_cap_after_label": false}\n', encoding="utf-8")
+        sub2 = await fd2.submit_order(
+            {
+                "order_id": "halden-order-1",
+                "run_id": "run-halden-2222",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Build returns desk.",
+                "virtual_now": "2026-12-14T00:00:00Z",
+                "world": {
+                    "mcp_url": "https://simhours.10academy.org/api/mcp",
+                    "factory_token": w2.factory_token,
+                    "app_token": w2.app_token,
+                },
+            }
+        )
+        await fd2.drain_background_tasks()
+        pid2 = sub2["product_id"]
+        assert pid2 != pid1
+        assert len(w2.build_completes) == 1
+
+        for tid, oid in [("TK-101", "HO-101"), ("TK-102", "HO-102"), ("TK-119", "HO-119")]:
+            await fd2.deliver(
+                {
+                    "product_id": pid2,
+                    "request_id": tid,
+                    "kind": "ticket.created",
+                    "virtual_now": "2026-12-14T10:00:00Z",
+                    "payload": {"ticket_id": tid, "order_id": oid},
+                }
+            )
+        # Repeat TK-101 within Run 2 -> deduped (zero extra refund)
+        await fd2.deliver(
+            {
+                "product_id": pid2,
+                "request_id": "TK-101",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T10:00:00Z",
+                "payload": {"ticket_id": "TK-101", "order_id": "HO-101"},
+            }
+        )
+        apr2_id = next(iter(w2.approvals.keys()))
+        assert apr2_id == apr1_id  # Same approval_id ('apr-1') as Run 1!
+        await fd2.handle_webhook(
+            webhook_id="wh-apr-1",
+            event_type="approval.decided",
+            run_id="run-halden-2222",
+            payload={
+                "type": "approval.decided",
+                "data": {"approval_id": apr2_id, "subject": "TK-102", "decision": "approved", "by": "Tomas"},
+            },
+        )
+        await fd2.drain_background_tasks()
+        assert len(w2.refunds) == 3
+        assert {r["order_id"]: r["amount"] for r in w2.refunds} == {
+            "HO-101": 17_200,
+            "HO-102": 41_200,
+            "HO-119": 9_200,  # Hold-Gate JSON override applied cleanly!
+        }
+        await wk2.aclose()
     finally:
         store.close()

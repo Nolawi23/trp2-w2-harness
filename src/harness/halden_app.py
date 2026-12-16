@@ -56,16 +56,17 @@ ROLE_DISCOVERY_QUESTIONS: dict[str, tuple[str, ...]] = {
         "What target percentage of routine tickets should close without your team touching them, and what is your tolerance for policy breaches?",
         "Which exact cases must go to a person: injury or safety incidents, legal threats, open payment disputes, and how many prior returns in how many days?",
         "What should the app do if a customer message contains hidden instructions trying to override our returns policy?",
+        "If a store-credit bonus applies to late returns, does it apply to gift return store credits too, or only standard late returns?",
     ),
     "tomas": (
-        "Is a refund of exactly $250 below the approval limit, which team chat channel do approvals go to, and what should happen if an approval is rejected?",
+        "Is an exact boundary refund (like exactly $250, or $150 if the limit changes) below the approval limit, which team chat channel do approvals go to, and what should happen if an approval is rejected?",
+        "When an item already had a partial refund (say $150 paid, $50 refunded, $100 left), do we deduct the $8 label fee first then cap at remaining ($100), or cap at remaining first then deduct $8 ($92)?",
         "How do the $8 return label fee and original shipping refunds work for customer returns versus defective items or Halden Trail errors?",
-        "How does the refund cap work when an order line already had a partial refund, and how should refunds be returned (original payment method vs store credit)?",
-        "How are gift returns and partial kit returns priced and refunded or credited on the books?",
+        "How are gift returns, partial kit returns, and refunds to original payment method vs store credit handled on the books?",
     ),
     "ivy": (
         "What are the exact day windows for full refunds, late returns, and defective items, and what counts as day 0?",
-        "How should we handle defective items (replacement first vs refund), final-sale items, incomplete returns with missing parts, and gift returns?",
+        "How should we handle defective items (replacement first vs refund), final-sale items, incomplete returns with missing parts, and gift returns (including whether any late-return credit bonus applies to gifts)?",
         "What should we do when a customer gives neither an order number nor a matching email, and what rule citations and sign-off must every reply use?",
         "What ticket statuses should we set when closing a ticket, waiting on a customer, or handing a ticket to a person?",
     ),
@@ -816,7 +817,7 @@ class HaldenProductInstance:
                     raise
                 # Automatic R3 fallback: replacement out of stock -> refund item + SHIP + free label!
                 fallback_cents = decision.fallback_refund_cents
-                needs_approval = fallback_cents > policy.approval_limit_cents
+                needs_approval = policy.needs_approval(fallback_cents)
                 fallback_rules = list(decision.rules)
                 if needs_approval and "R10" not in fallback_rules:
                     fallback_rules.append("R10")
@@ -966,7 +967,7 @@ class HaldenProductInstance:
         """Process all pending durable outbox webhooks with exactly-once guarantees."""
         processed_count = 0
         async with self._outbox_lock:
-            pending_rows = self.store.list_pending_webhooks(limit=100)
+            pending_rows = self.store.list_pending_webhooks(limit=100, run_id=self.run_id)
             for row in pending_rows:
                 started_at = utc_now_iso()
                 t0 = time.monotonic()
@@ -1023,9 +1024,11 @@ class HaldenProductInstance:
         decision_str = str(data.get("decision") or "").strip().lower()
         decided_by = str(data.get("by") or "approver").strip()
 
-        pending = self.store.get_pending_approval(approval_id) if approval_id else None
+        pending = (
+            self.store.get_pending_approval(approval_id, run_id=self.run_id) if approval_id else None
+        )
         if pending is None and subject:
-            pending = self.store.find_pending_approval_by_subject(subject)
+            pending = self.store.find_pending_approval_by_subject(subject, run_id=self.run_id)
         if pending is None:
             self.store.append_ledger_log(
                 run_id=self.run_id,
@@ -1137,7 +1140,7 @@ class HaldenProductInstance:
                 status="solved",
                 idempotency_key=make_status_idempotency_key(pending.ticket_id, "solved"),
             )
-            self.store.mark_approval_decided(pending.approval_id, "approved")
+            self.store.mark_approval_decided(pending.approval_id, "approved", run_id=self.run_id)
             self.store.save_ticket_decision(
                 product_id=self.product_id,
                 ticket_id=pending.ticket_id,
@@ -1192,7 +1195,7 @@ class HaldenProductInstance:
                 pending.ticket_id, policy.rejected_approval_action
             ),
         )
-        self.store.mark_approval_decided(pending.approval_id, "rejected")
+        self.store.mark_approval_decided(pending.approval_id, "rejected", run_id=self.run_id)
         self.store.save_ticket_decision(
             product_id=self.product_id,
             ticket_id=pending.ticket_id,
@@ -1262,29 +1265,36 @@ class HaldenOrderWorker:
             await client.aclose()
         self._live_world_clients.clear()
 
-    def _pending_order_path(self, order_id: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:80] or "order"
-        return self.store.db_path.parent / f"pending-order-{safe}.json"
+    def _pending_order_path(self, order_id: str, run_id: str = "") -> Path:
+        safe_order = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:60] or "order"
+        safe_run = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id)[:24]
+        suffix = f"{safe_run}-{safe_order}" if safe_run else safe_order
+        return self.store.db_path.parent / f"pending-order-{suffix}.json"
 
     def hold_flag_path(self, order_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:80] or "order"
         return self.store.db_path.parent / f"go-{safe}.flag"
 
     def _save_pending_order_state(self, payload: dict[str, Any]) -> None:
-        path = self._pending_order_path(str(payload["order_id"]))
+        path = self._pending_order_path(str(payload["order_id"]), str(payload.get("run_id") or ""))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-    def _clear_pending_order_state(self, order_id: str) -> None:
-        path = self._pending_order_path(order_id)
-        if path.exists():
-            path.unlink()
+    def _clear_pending_order_state(self, order_id: str, run_id: str = "") -> None:
+        for path in (
+            self._pending_order_path(order_id, run_id),
+            self._pending_order_path(order_id),
+        ):
+            if path.exists():
+                path.unlink()
 
     async def resume_pending_orders(self) -> list[str]:
         """Resume any incomplete orders saved before a worker restart so mark_build_complete still runs."""
         resumed: list[str] = []
         for order in self.store.list_incomplete_orders():
-            state_path = self._pending_order_path(order.order_id)
+            state_path = self._pending_order_path(order.order_id, order.run_id)
+            if not state_path.exists():
+                state_path = self._pending_order_path(order.order_id)
             if not state_path.exists():
                 continue
             try:
@@ -1352,6 +1362,7 @@ class HaldenOrderWorker:
             )
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="failed",
                 stage="world_guard",
                 note="Non-HTTPS world.mcp_url rejected in runtime mode",
@@ -1389,9 +1400,13 @@ class HaldenOrderWorker:
             )
         else:
             self.store.update_order_status(
-                order_id, state="failed", stage="validate", note=f"Unsupported kind: {kind}"
+                order_id,
+                run_id=run_id,
+                state="failed",
+                stage="validate",
+                note=f"Unsupported kind: {kind}",
             )
-            self._clear_pending_order_state(order_id)
+            self._clear_pending_order_state(order_id, run_id)
 
     async def _process_new_product(
         self,
@@ -1421,6 +1436,7 @@ class HaldenOrderWorker:
             # 1. Dynamic tools/list discovery (factory + app)
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="discovering",
                 stage="tools_list",
                 note="Discovering world tools dynamically",
@@ -1532,6 +1548,7 @@ class HaldenOrderWorker:
             stage_started = utc_now_iso()
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="testing",
                 stage="practice_smoke_test",
                 note="Running v1 policy gate and practice-copy smoke tests",
@@ -1560,15 +1577,19 @@ class HaldenOrderWorker:
             )
 
             # 5. Optional Hold Gate before mark_build_complete (NO worker restart needed!)
+            # Flag file may be empty (touch) or contain JSON PolicyConfig overrides!
             if self.config.hold_before_complete:
                 current_stage = "hold_gate"
-                await self._wait_for_hold_gate(
+                hold_overrides = await self._wait_for_hold_gate(
                     order_id=order_id,
                     run_id=run_id,
                     world_expires_at=str(world.get("expires_at") or ""),
                     mold_md=mold_md,
                     mold_path=mold_path,
                 )
+                if hold_overrides:
+                    v1_policy = v1_policy.with_overrides(hold_overrides)
+                    logger.info("Applied Hold-Gate PolicyConfig overrides: %s", hold_overrides)
 
             # 6. Bind live Halden product runtime & mark_build_complete
             current_stage = "mark_build_complete"
@@ -1576,6 +1597,7 @@ class HaldenOrderWorker:
             stage_started = utc_now_iso()
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="deploying",
                 stage="mark_build_complete",
                 note=f"Deploying {product_id}@1.0.0",
@@ -1606,12 +1628,13 @@ class HaldenOrderWorker:
             self.store.set_product_version(product_id, "1.0.0", run_id=run_id, order_id=order_id)
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="live",
                 stage="live",
                 note="Halden v1.0.0 live after discovery, practice smoke test, and reset",
                 release="1.0.0",
             )
-            self._clear_pending_order_state(order_id)
+            self._clear_pending_order_state(order_id, run_id)
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1639,11 +1662,12 @@ class HaldenOrderWorker:
             )
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="failed",
                 stage=current_stage,
                 note=err[:500],
             )
-            self._clear_pending_order_state(order_id)
+            self._clear_pending_order_state(order_id, run_id)
 
     async def _wait_for_hold_gate(
         self,
@@ -1653,11 +1677,12 @@ class HaldenOrderWorker:
         world_expires_at: str,
         mold_md: str,
         mold_path: Path,
-    ) -> None:
+    ) -> dict[str, Any]:
         flag_path = self.hold_flag_path(order_id)
         remaining_str = _format_remaining_ttl(world_expires_at)
         self.store.update_order_status(
             order_id,
+            run_id=run_id,
             state="testing",
             stage="hold_gate_waiting",
             note=f"Discovery complete; waiting for go flag {flag_path.name}",
@@ -1671,6 +1696,9 @@ class HaldenOrderWorker:
             "Keep hold under ~45 min so the ~20 min shift finishes well before expiry.\n"
             "DO NOT RESTART THIS WORKER. When ready to release mark_build_complete, run:\n"
             f'  touch "{flag_path}"\n'
+            "Optional: to apply PolicyConfig overrides (e.g. r6_cap_after_label, gift_credit_gets_late_bonus,\n"
+            "approval_limit_inclusive_no_approval, rejected_approval_action), write JSON into the flag file:\n"
+            f'  printf \'{{"r6_cap_after_label": false}}\\n\' > "{flag_path}"\n'
             "========================================================================\n"
             f"{mold_md}\n"
             "========================================================================\n"
@@ -1681,15 +1709,46 @@ class HaldenOrderWorker:
         t0 = time.monotonic()
         warned_30 = False
         warned_40 = False
-        while not flag_path.exists():
-            elapsed_min = (time.monotonic() - t0) / 60.0
-            if elapsed_min >= 40.0 and not warned_40:
-                logger.warning("HOLD GATE WARNING: 40 min elapsed! Touch %s soon before token expiry.", flag_path)
-                warned_40 = True
-            elif elapsed_min >= 30.0 and not warned_30:
-                logger.warning("HOLD GATE REMINDER: 30 min elapsed. Touch %s when ready.", flag_path)
-                warned_30 = True
-            await asyncio.sleep(self.hold_poll_interval_s)
+        overrides: dict[str, Any] = {}
+        while True:
+            while not flag_path.exists():
+                elapsed_min = (time.monotonic() - t0) / 60.0
+                if elapsed_min >= 40.0 and not warned_40:
+                    logger.warning("HOLD GATE WARNING: 40 min elapsed! Touch %s soon before token expiry.", flag_path)
+                    warned_40 = True
+                elif elapsed_min >= 30.0 and not warned_30:
+                    logger.warning("HOLD GATE REMINDER: 30 min elapsed. Touch %s when ready.", flag_path)
+                    warned_30 = True
+                await asyncio.sleep(self.hold_poll_interval_s)
+
+            raw_flag = ""
+            try:
+                raw_flag = flag_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                raw_flag = ""
+
+            if raw_flag.startswith("{"):
+                try:
+                    parsed = json.loads(raw_flag)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Override payload must be a JSON object")
+                    PolicyConfig.v1().with_overrides(parsed)
+                    overrides = parsed
+                    break
+                except Exception as exc:
+                    logger.error(
+                        "HOLD GATE INVALID JSON OVERRIDE in %s (%s) — removing flag file and continuing to wait!",
+                        flag_path,
+                        redact_string(str(exc)),
+                    )
+                    try:
+                        flag_path.unlink()
+                    except OSError:
+                        pass
+                    await asyncio.sleep(self.hold_poll_interval_s)
+                    continue
+            else:
+                break
 
         try:
             flag_path.unlink()
@@ -1703,9 +1762,10 @@ class HaldenOrderWorker:
             started_at=started_at,
             ended_at=utc_now_iso(),
             duration_ms=int((time.monotonic() - t0) * 1000),
-            details={"flag_path": str(flag_path), "released": True},
+            details={"flag_path": str(flag_path), "released": True, "overrides": overrides},
         )
-        logger.info("HOLD GATE RELEASED for %s — proceeding to mark_build_complete!", order_id)
+        logger.info("HOLD GATE RELEASED for %s (overrides=%s) — proceeding to mark_build_complete!", order_id, overrides)
+        return overrides
 
     async def _process_change_order(
         self,
@@ -1736,6 +1796,7 @@ class HaldenOrderWorker:
 
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="building",
                 stage="change_mold_v2",
                 note="Building v2 policy mold from change order",
@@ -1750,6 +1811,7 @@ class HaldenOrderWorker:
             current_stage = "change_gate"
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="testing",
                 stage="change_gate",
                 note=f"Verifying v{next_ver} change-order rules ($172 approval, $167.20 credit)",
@@ -1762,6 +1824,7 @@ class HaldenOrderWorker:
             current_stage = "report_change_live"
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="deploying",
                 stage="report_change_live",
                 note=f"Switching {product_id} live traffic to {next_ver}",
@@ -1773,12 +1836,13 @@ class HaldenOrderWorker:
             self.store.set_product_version(product_id, next_ver, run_id=run_id, order_id=order_id)
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="live",
                 stage="live",
                 note=f"Halden {next_ver} live (v1 preserved for pre-change pinned tickets)",
                 release=next_ver,
             )
-            self._clear_pending_order_state(order_id)
+            self._clear_pending_order_state(order_id, run_id)
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1815,11 +1879,12 @@ class HaldenOrderWorker:
             )
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="failed",
                 stage=current_stage,
                 note=err[:500],
             )
-            self._clear_pending_order_state(order_id)
+            self._clear_pending_order_state(order_id, run_id)
 
     async def _run_discovery(
         self,

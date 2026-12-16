@@ -315,6 +315,10 @@ class RelayWorker:
                     "invalid_envelope",
                     f"Relay call item missing tool name (keys={sorted(item.keys())}).",
                 )
+            if tool_name == "order_status" and "run_id" not in arguments:
+                env_run_id = item.get("run_id")
+                if isinstance(env_run_id, str) and env_run_id.strip():
+                    arguments = {**arguments, "run_id": env_run_id.strip()}
             return await self.front_door.dispatch_call(tool_name, arguments)
 
         if kind == "health":

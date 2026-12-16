@@ -111,6 +111,7 @@ class ContractCheckOrderWorker:
                 )
                 self.store.update_order_status(
                     order_id,
+                    run_id=run_id,
                     state="live",
                     stage="synthetic_complete",
                     note="Synthetic world URL; skipped external world calls",
@@ -119,6 +120,7 @@ class ContractCheckOrderWorker:
             else:
                 self.store.update_order_status(
                     order_id,
+                    run_id=run_id,
                     state="failed",
                     stage="world_guard",
                     note="Non-HTTPS world.mcp_url skipped by safety guard",
@@ -142,6 +144,7 @@ class ContractCheckOrderWorker:
                 # 1. Dynamic tools/list discovery (never hardcode tool schemas)
                 self.store.update_order_status(
                     order_id,
+                    run_id=run_id,
                     state="discovering",
                     stage="tools_list",
                     note="Discovering world tools dynamically",
@@ -197,6 +200,7 @@ class ContractCheckOrderWorker:
                     # In full runtime mode, Milestone 2+ replaces or extends this worker.
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="building",
                         stage="awaiting_runtime_builder",
                         note="World discovery complete; runtime builder not yet attached",
@@ -208,6 +212,7 @@ class ContractCheckOrderWorker:
                     target_version = "1.0.0"
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="building",
                         stage="contract_check_build",
                         note="Preparing contract_check release",
@@ -217,6 +222,7 @@ class ContractCheckOrderWorker:
                     stage_started_at = utc_now_iso()
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="deploying",
                         stage="mark_build_complete",
                         note=f"Reporting build complete for {product_id}@{target_version}",
@@ -236,6 +242,7 @@ class ContractCheckOrderWorker:
                     )
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="live",
                         stage="live",
                         note="mark_build_complete succeeded",
@@ -260,6 +267,7 @@ class ContractCheckOrderWorker:
                     target_version = bump_release_version(current_ver)
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="building",
                         stage="contract_check_change",
                         note=f"Preparing change release {target_version}",
@@ -269,6 +277,7 @@ class ContractCheckOrderWorker:
                     stage_started_at = utc_now_iso()
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="deploying",
                         stage="report_change_live",
                         note=f"Reporting change live for {product_id}@{target_version}",
@@ -285,6 +294,7 @@ class ContractCheckOrderWorker:
                     )
                     self.store.update_order_status(
                         order_id,
+                        run_id=run_id,
                         state="live",
                         stage="live",
                         note="report_change_live succeeded",
@@ -325,6 +335,7 @@ class ContractCheckOrderWorker:
             )
             self.store.update_order_status(
                 order_id,
+                run_id=run_id,
                 state="failed",
                 stage=current_stage,
                 note=redacted_err[:500],

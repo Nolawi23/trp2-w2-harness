@@ -60,7 +60,7 @@ async def test_submit_order_new_product_assigns_deterministic_product_id_and_is_
     first = await fd.submit_order(args)
     await fd.drain_background_tasks()
 
-    expected_pid = deterministic_product_id("Halden Trail", "ord-det-1")
+    expected_pid = deterministic_product_id("Halden Trail", "ord-det-1", run_id="run-001")
     assert first["accepted"] is True
     assert first["product_id"] == expected_pid
     assert len(runner.calls) == 1
@@ -247,3 +247,102 @@ def test_poll_concurrency_max_4_enforced(tmp_path: Path) -> None:
         HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path, poll_concurrency=5)
     with pytest.raises(ConfigError):
         HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path, poll_wait_s=26)
+
+
+async def test_two_runs_with_same_order_and_request_ids_are_isolated_while_within_run_repeats_dedupe(
+    tmp_config: HarnessConfig, store: StateStore
+) -> None:
+    """Every Halden run reuses order_id='halden-order-1' and request_id='TK-101' — runs MUST NOT collide."""
+    runner = _CountingOrderRunner()
+    deliver_calls: list[tuple[str, str]] = []
+
+    async def deliver_handler(args: dict[str, Any], policy_ver: str) -> dict[str, Any]:
+        deliver_calls.append((str(args["product_id"]), str(args["request_id"])))
+        return {
+            "status": "handled",
+            "served_by_version": policy_ver,
+            "summary": f"Handled {args['request_id']} for {args['product_id']}",
+        }
+
+    fd = FrontDoor(tmp_config, store, order_runner=runner, deliver_handler=deliver_handler)
+
+    # Run 1 submits halden-order-1 + delivers TK-101 + receives webhook wh-1
+    args_r1 = make_submit_order_args(order_id="halden-order-1", run_id="run-alpha-1111")
+    res_r1 = await fd.submit_order(args_r1)
+    await fd.drain_background_tasks()
+    pid_r1 = res_r1["product_id"]
+
+    # Repeat submit_order WITHIN Run 1 -> deduped!
+    res_r1_dup = await fd.submit_order(args_r1)
+    assert res_r1_dup == res_r1
+    assert len(runner.calls) == 1
+
+    d_r1 = await fd.deliver(
+        {
+            "product_id": pid_r1,
+            "request_id": "TK-101",
+            "kind": "ticket.created",
+            "virtual_now": "2026-12-14T10:00:00Z",
+            "payload": {"ticket_id": "TK-101"},
+        }
+    )
+    assert d_r1["status"] == "handled"
+    wh_r1 = await fd.handle_webhook(
+        webhook_id="wh-apr-1",
+        event_type="approval.decided",
+        payload={"type": "approval.decided", "data": {"approval_id": "apr-1", "decision": "approved"}},
+        run_id="run-alpha-1111",
+    )
+    assert wh_r1["duplicate"] is False
+
+    # Run 2 reuses the EXACT SAME order_id, request_id, ticket_id, webhook_id, approval_id!
+    args_r2 = make_submit_order_args(order_id="halden-order-1", run_id="run-beta-2222")
+    res_r2 = await fd.submit_order(args_r2)
+    await fd.drain_background_tasks()
+    pid_r2 = res_r2["product_id"]
+
+    assert pid_r2 != pid_r1
+    assert len(runner.calls) == 2
+    assert runner.calls[1]["run_id"] == "run-beta-2222"
+
+    # Deliver TK-101 in Run 2 executes fresh (does NOT return Run 1's cached delivery!)
+    d_r2 = await fd.deliver(
+        {
+            "product_id": pid_r2,
+            "request_id": "TK-101",
+            "kind": "ticket.created",
+            "virtual_now": "2026-12-14T10:00:00Z",
+            "payload": {"ticket_id": "TK-101"},
+        }
+    )
+    assert d_r2["summary"] == f"Handled TK-101 for {pid_r2}"
+    assert len(deliver_calls) == 2
+
+    # Repeat TK-101 WITHIN Run 2 IS still deduped!
+    d_r2_dup = await fd.deliver(
+        {
+            "product_id": pid_r2,
+            "request_id": "TK-101",
+            "kind": "ticket.created",
+            "virtual_now": "2026-12-14T10:00:00Z",
+            "payload": {"ticket_id": "TK-101"},
+        }
+    )
+    assert d_r2_dup == d_r2
+    assert len(deliver_calls) == 2
+
+    # Webhook wh-apr-1 / apr-1 in Run 2 is NOT shadowed by Run 1, while repeat in Run 2 IS deduped!
+    wh_r2 = await fd.handle_webhook(
+        webhook_id="wh-apr-1",
+        event_type="approval.decided",
+        payload={"type": "approval.decided", "data": {"approval_id": "apr-1", "decision": "approved"}},
+        run_id="run-beta-2222",
+    )
+    assert wh_r2["duplicate"] is False
+    wh_r2_dup = await fd.handle_webhook(
+        webhook_id="wh-apr-1",
+        event_type="approval.decided",
+        payload={"type": "approval.decided", "data": {"approval_id": "apr-1", "decision": "approved"}},
+        run_id="run-beta-2222",
+    )
+    assert wh_r2_dup["duplicate"] is True

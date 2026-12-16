@@ -40,11 +40,16 @@ class UnknownToolError(FrontDoorError):
         super().__init__("unknown_tool", f"Unsupported front door tool: {tool_name!r}")
 
 
-def deterministic_product_id(client_name: str, order_id: str) -> str:
-    """Generate a deterministic, URL-safe product_id for kind='new_product'."""
+def deterministic_product_id(
+    client_name: str, order_id: str, run_id: str = ""
+) -> str:
+    """Generate a deterministic, run-scoped, URL-safe product_id for kind='new_product'."""
     slug = re.sub(r"[^a-z0-9]+", "-", client_name.strip().lower()).strip("-")
-    slug = slug[:24] or "product"
-    digest = hashlib.sha256(f"{client_name}:{order_id}".encode("utf-8")).hexdigest()[:8]
+    slug = slug[:20] or "product"
+    run_prefix = re.sub(r"[^a-z0-9]+", "", run_id.strip().lower())[:8]
+    digest = hashlib.sha256(f"{client_name}:{run_id}:{order_id}".encode("utf-8")).hexdigest()[:6]
+    if run_prefix:
+        return f"{slug}-{run_prefix}-{digest}"
     return f"{slug}-{digest}"
 
 
@@ -147,13 +152,13 @@ class FrontDoor:
         if not virtual_now:
             raise FrontDoorError("invalid_arguments", "virtual_now is required.")
 
-        # Idempotent on order_id: return cached first response without side effects.
-        existing = self.store.get_order(order_id)
+        # Idempotent on (run_id, order_id): return cached first response within the same run.
+        existing = self.store.get_order(order_id, run_id=run_id)
         if existing is not None:
             return dict(existing.submit_response)
 
         if kind == "new_product":
-            product_id = deterministic_product_id(client_name, order_id)
+            product_id = deterministic_product_id(client_name, order_id, run_id=run_id)
         else:
             incoming_product_id = str(arguments.get("product_id") or "").strip()
             if not incoming_product_id:
@@ -225,10 +230,12 @@ class FrontDoor:
         if not isinstance(arguments, dict):
             raise FrontDoorError("invalid_arguments", "order_status arguments must be an object.")
         order_id = str(arguments.get("order_id") or "").strip()
+        run_id_raw = str(arguments.get("run_id") or "").strip()
+        run_id_opt = run_id_raw or None
         if not order_id:
             raise FrontDoorError("invalid_arguments", "order_id is required.")
 
-        order = self.store.get_order(order_id)
+        order = self.store.get_order(order_id, run_id=run_id_opt)
         if order is None:
             return {
                 "state": "failed",
@@ -267,14 +274,15 @@ class FrontDoor:
         if not kind:
             raise FrontDoorError("invalid_arguments", "kind is required.")
 
-        # Fast-path idempotency check before acquiring per-request lock.
-        existing = self.store.get_delivery(request_id)
+        # Fast-path idempotency check scoped by (product_id, request_id).
+        existing = self.store.get_delivery(request_id, product_id=product_id)
         if existing is not None:
             return dict(existing.response)
 
-        lock = self._deliver_locks.setdefault(request_id, asyncio.Lock())
+        lock_key = f"{product_id}:{request_id}"
+        lock = self._deliver_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
-            existing = self.store.get_delivery(request_id)
+            existing = self.store.get_delivery(request_id, product_id=product_id)
             if existing is not None:
                 return dict(existing.response)
 

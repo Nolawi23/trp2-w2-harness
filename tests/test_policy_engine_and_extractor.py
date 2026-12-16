@@ -226,3 +226,69 @@ def test_policy_doc_drift_warning_is_non_blocking_and_flags_mismatches() -> None
     ]
     warnings = check_policy_docs_against_v1(drifted_doc)
     assert len(warnings) >= 5
+
+
+def test_r6_cap_after_label_switch_100_vs_92_and_overrides() -> None:
+    """Verify R6 order switch ($100 default vs $92 cap-first), exact boundary switch, and v2 carry-over."""
+    ho119 = PolicyInput(
+        ticket_id="TK-119",
+        virtual_now=date(2026, 12, 14),
+        order_id="HO-119",
+        delivered_at=date(2026, 12, 5),
+        order_paid_cents=15_000,
+        order_refunded_cents=5_000,
+        line=OrderLineInput(
+            line_id="L1",
+            name="Sleeping pad",
+            paid_cents=15_000,
+            already_refunded_cents=5_000,
+            explicit_remaining_cents=10_000,
+        ),
+    )
+    # Default (r6_cap_after_label=True): min($150 - $8, $100) = $100.00
+    v1_default = PolicyConfig.v1()
+    d_default = PolicyEngine.evaluate(v1_default, ho119)
+    assert d_default.action == "refund"
+    assert d_default.amount_cents == 10_000
+    assert "R6" in d_default.rules
+
+    # Override (r6_cap_after_label=False): min($150, $100) - $8 = $92.00
+    v1_cap_first = v1_default.with_overrides(
+        {
+            "r6_cap_after_label": False,
+            "gift_credit_gets_late_bonus": True,
+            "approval_limit_inclusive_no_approval": False,
+            "rejected_approval_action": "solved",
+        }
+    )
+    d_cap_first = PolicyEngine.evaluate(v1_cap_first, ho119)
+    assert d_cap_first.action == "refund"
+    assert d_cap_first.amount_cents == 9_200
+    assert "R6" in d_cap_first.rules
+
+    # Overrides carry through PolicyConfig.from_change_request into v2!
+    v2_from_override = PolicyConfig.from_change_request(
+        v1_cap_first,
+        "Holiday 45-day window, +10% late credit bonus, approval limit from $250 to $150.",
+        new_version="2.0.0",
+    )
+    assert v2_from_override.r6_cap_after_label is False
+    assert v2_from_override.gift_credit_gets_late_bonus is True
+    assert v2_from_override.approval_limit_inclusive_no_approval is False
+    assert v2_from_override.rejected_approval_action == "solved"
+    assert v2_from_override.approval_limit_cents == 15_000
+
+    # With approval_limit_inclusive_no_approval=False, exactly $150.00 requires approval!
+    d_exact_150 = PolicyEngine.evaluate(
+        v2_from_override,
+        PolicyInput(
+            ticket_id="TK-128",
+            virtual_now=date(2026, 12, 15),
+            order_id="HO-128",
+            delivered_at=date(2026, 12, 10),
+            order_paid_cents=15_800,
+            line=OrderLineInput(line_id="L1", name="Pack", paid_cents=15_800),
+        ),
+    )
+    assert d_exact_150.amount_cents == 15_000
+    assert d_exact_150.requires_approval is True
