@@ -173,6 +173,8 @@ def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
             paid = _int_cents(item, "paid_cents", "paid", "price_cents", "price", "amount_cents", "amount")
             refunded = _int_cents(item, "refunded_cents", "refunded", "already_refunded_cents", "already_refunded")
             credited = _int_cents(item, "credited_cents", "credited", "already_credited_cents")
+            raw_rem = item.get("remaining_cents", item.get("remaining"))
+            explicit_rem = int(raw_rem) if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) else None
             final_sale = bool(item.get("final_sale") or item.get("is_final_sale"))
             in_stock = bool(item.get("in_stock", True))
 
@@ -193,6 +195,7 @@ def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
                     paid_cents=paid,
                     already_refunded_cents=refunded,
                     already_credited_cents=credited,
+                    explicit_remaining_cents=explicit_rem,
                     final_sale=final_sale,
                     in_stock=in_stock,
                     kit_parts=kit_parts,
@@ -416,9 +419,10 @@ class HaldenProductInstance:
                 else:
                     raise
         elif customer_id or pre_extract.customer_email:
-            lookup_email = pre_extract.customer_email or (customer_id if "@" in customer_id else "")
-            if lookup_email:
-                found_orders = await self.adapter.find_orders(customer_email=lookup_email)
+            # Halden payments_find_orders accepts customer id OR email.
+            lookup_customer = pre_extract.customer_email or customer_id
+            if lookup_customer:
+                found_orders = await self.adapter.find_orders(customer_email=lookup_customer)
                 if len(found_orders) == 1:
                     order_data = found_orders[0]
                     order_id = str(order_data.get("order_id") or order_data.get("id") or "").strip()
@@ -505,7 +509,8 @@ class HaldenProductInstance:
             order_remaining_cents=order_remaining,
             is_gift=bool(raw_order.get("is_gift") or raw_order.get("gift") or extraction.is_gift),
             open_dispute=bool(
-                raw_order.get("open_dispute")
+                raw_order.get("dispute_open")
+                or raw_order.get("open_dispute")
                 or raw_order.get("has_dispute")
                 or raw_order.get("disputed")
                 or extraction.open_dispute
@@ -1238,6 +1243,14 @@ class HaldenOrderWorker:
                 run_id=run_id,
                 order_id=order_id,
             )
+            policy_mismatches = check_policy_docs_against_v1(
+                discovery_record.get("policy_docs", [])
+            )
+            if policy_mismatches:
+                logger.warning(
+                    "POLICY DOC DRIFT WARNING (non-blocking — review before trusting run): %s",
+                    policy_mismatches,
+                )
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1249,6 +1262,7 @@ class HaldenOrderWorker:
                 details={
                     "policy_docs_count": len(discovery_record.get("policy_docs", [])),
                     "questions_asked": len(discovery_record.get("qa", [])),
+                    "policy_doc_warnings": policy_mismatches,
                 },
             )
 
@@ -1640,6 +1654,34 @@ def _pick_discovery_persona(people: list[Any]) -> str | None:
             if pid:
                 return pid
     return None
+
+
+def check_policy_docs_against_v1(policy_docs: list[dict[str, Any]]) -> list[str]:
+    """Non-blocking sanity check comparing discovered policy doc text against PolicyConfig.v1 constants.
+
+    Returns a list of human-readable warning strings if any expected v1 rule anchor is not found.
+    Never auto-blocks mark_build_complete because wording differences can cause false alarms.
+    """
+    if not policy_docs:
+        return []
+    combined = "\n".join(json.dumps(doc, ensure_ascii=False) for doc in policy_docs).lower()
+    if len(combined) < 80:
+        return []
+
+    checks: tuple[tuple[str, str], ...] = (
+        ("30-day return window (R1)", r"\b30\b"),
+        ("60-day late credit window (R2)", r"\b60\b"),
+        ("1-year / 365-day defect warranty (R3)", r"(?:\b1\s*year\b|\bone\s+year\b|\b365\b)"),
+        ("$8 return label fee (R5)", r"(?:\$\s*8\b|\b800\b|\beight\s+dollars?\b)"),
+        ("15% incomplete return deduction (R7)", r"\b15\s*%"),
+        ("$250 approval limit (R10)", r"(?:\$\s*250\b|\b25000\b)"),
+        ("3 returns in 90 days escalation (R11)", r"\b90\b"),
+    )
+    warnings: list[str] = []
+    for label, pattern in checks:
+        if not re.search(pattern, combined):
+            warnings.append(f"Expected anchor not found in policy docs: {label}")
+    return warnings
 
 
 def _discover_practice_ticket_ids(view_data: dict[str, Any]) -> list[str]:

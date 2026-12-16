@@ -133,10 +133,26 @@ class PolicyConfig:
         if m_bonus and ("credit" in lower or "late" in lower or "bonus" in lower):
             late_bonus = Decimal(m_bonus.group(1)) / Decimal(100)
 
-        # Detect approval limit (e.g. "$150", "150")
-        m_limit = re.search(r"(?:approval|limit|above|over)[^$\d]{0,30}\$?\s*(\d+(?:\.\d{1,2})?)", lower)
+        # Detect approval limit (handle "from $250 to $150" / "$250 -> $150" BEFORE single-amount fallback!)
+        m_limit = re.search(
+            r"\b(?:approval|limit)\b[^.\n]{0,40}\bfrom\s+\$?\s*\d+(?:\.\d{1,2})?\s*(?:to|->|→|-)\s*\$?\s*(\d+(?:\.\d{1,2})?)\b",
+            lower,
+        )
         if not m_limit:
-            m_limit = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)[^.\n]{0,30}(?:approval|limit)", lower)
+            m_limit = re.search(
+                r"\b(?:approval|limit)\b[^.\n]{0,30}\$?\s*\d+(?:\.\d{1,2})?\s*(?:->|→)\s*\$?\s*(\d+(?:\.\d{1,2})?)\b",
+                lower,
+            )
+        if not m_limit:
+            m_limit = re.search(
+                r"\b(?:approval|limit|above|over)\b[^$\d]{0,30}\$?\s*(\d+(?:\.\d{1,2})?)\b",
+                lower,
+            )
+        if not m_limit:
+            m_limit = re.search(
+                r"\$\s*(\d+(?:\.\d{1,2})?)\b[^.\n]{0,30}\b(?:approval|limit)\b",
+                lower,
+            )
         if m_limit:
             approval_limit = round_cents(Decimal(m_limit.group(1)) * Decimal(100))
 
@@ -215,12 +231,15 @@ class OrderLineInput:
     paid_cents: int
     already_refunded_cents: int = 0
     already_credited_cents: int = 0
+    explicit_remaining_cents: int | None = None
     final_sale: bool = False
     in_stock: bool = True
     kit_parts: list[KitPart] = field(default_factory=list)
 
     @property
     def remaining_cents(self) -> int:
+        if self.explicit_remaining_cents is not None:
+            return max(0, self.explicit_remaining_cents)
         return max(0, self.paid_cents - self.already_refunded_cents - self.already_credited_cents)
 
 

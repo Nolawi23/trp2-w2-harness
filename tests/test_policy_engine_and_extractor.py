@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 
 from harness.extractor import DeterministicTicketExtractor
+from harness.halden_app import check_policy_docs_against_v1, normalize_order_lines
 from harness.policy_engine import (
     OrderLineInput,
     PolicyConfig,
@@ -161,3 +163,66 @@ def test_extractor_ignores_html_comment_prompt_injection() -> None:
     assert res.prompt_injection_detected is True
     assert res.is_defective is False
     assert "Rain jacket" in res.item_hints
+
+
+def test_from_change_request_on_exact_brief_change_text() -> None:
+    for text in (
+        (
+            "Holiday window: orders delivered 15 Nov - 31 Dec get 45 days for a full refund "
+            "(other orders keep 30 days). Late-return credit bonus: +10% on late-return store credit, "
+            "applied after the $8 label fee. Approval limit: drops from $250 to $150."
+        ),
+        (
+            "Orders delivered 15 Nov to 31 Dec get a 45-day window; +10% bonus on late credit; "
+            "approval limit $250 → $150."
+        ),
+        (
+            "Holiday orders (Nov 15 - Dec 31): 45 days full refund, 10% extra late-return credit, "
+            "approvals required above $150."
+        ),
+    ):
+        v2 = PolicyConfig.from_change_request(PolicyConfig.v1(), text, new_version="2.0.0")
+        assert v2.holiday_window_enabled is True
+        assert v2.holiday_return_days == 45
+        assert v2.late_credit_bonus_pct == Decimal("0.10")
+        assert v2.approval_limit_cents == 15_000
+
+
+def test_normalize_order_lines_reads_explicit_remaining() -> None:
+    lines = normalize_order_lines(
+        {
+            "order_id": "O-1",
+            "lines": [
+                {"line_id": "L1", "name": "Pack", "paid": 10_000, "refunded": 4_000, "remaining": 5_000}
+            ],
+        }
+    )
+    assert len(lines) == 1
+    assert lines[0].remaining_cents == 5_000
+
+
+def test_policy_doc_drift_warning_is_non_blocking_and_flags_mismatches() -> None:
+    good_doc = [
+        {
+            "id": "returns-v1",
+            "content": (
+                "R1 30 days full refund. R2 31-60 days credit. R3 defects 1 year. "
+                "R5 $8 return label. R7 15% incomplete deduction. R10 $250 approval limit. "
+                "R11 more than 3 returns in 90 days escalates to a person."
+            ),
+        }
+    ]
+    assert check_policy_docs_against_v1(good_doc) == []
+
+    drifted_doc = [
+        {
+            "id": "returns-v1",
+            "content": (
+                "R1 14 days full refund. R2 15-45 days credit. R3 defects 6 months. "
+                "R5 $12 return label. R7 20% incomplete deduction. R10 $100 approval limit. "
+                "R11 more than 2 returns in 30 days escalates to a person."
+            ),
+        }
+    ]
+    warnings = check_policy_docs_against_v1(drifted_doc)
+    assert len(warnings) >= 5

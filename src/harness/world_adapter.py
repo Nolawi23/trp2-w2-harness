@@ -505,7 +505,7 @@ class WorldAdapter:
         mapped = self._require_tool("find_orders")
         args = self._build_args(
             mapped,
-            [(("email", "customer_email", "customer", "query"), customer_email)],
+            [(("email", "customer_email", "customer", "customer_id", "query"), customer_email)],
         )
         data = await self._call_with_retry(mapped, args)
         if isinstance(data, list):
