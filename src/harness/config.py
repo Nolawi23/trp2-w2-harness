@@ -69,9 +69,11 @@ class HarnessConfig:
     db_path: Path | None = None
     deliveries_dir: Path | None = None
     ledger_dir: Path | None = None
+    conversations_dir: Path | None = None
     logs_dir: Path | None = None
     poll_wait_s: int = DEFAULT_POLL_WAIT_S
     poll_concurrency: int = 1
+    hold_before_complete: bool = False
     name: str = HARNESS_NAME
     version: str = HARNESS_VERSION
     repo_url: str | None = None
@@ -92,6 +94,10 @@ class HarnessConfig:
             self.ledger_dir = self.data_dir / "ledger"
         else:
             self.ledger_dir = Path(self.ledger_dir)
+        if self.conversations_dir is None:
+            self.conversations_dir = self.data_dir / "conversations"
+        else:
+            self.conversations_dir = Path(self.conversations_dir)
         if self.logs_dir is None:
             self.logs_dir = self.data_dir / "logs"
         else:

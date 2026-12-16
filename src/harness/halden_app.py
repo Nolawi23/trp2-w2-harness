@@ -1,4 +1,4 @@
-"""Halden Trail Product Runtime, Durable Webhook Outbox Consumer, and Build-Phase Order Worker."""
+"""Halden Trail Product Runtime, Durable Webhook Outbox Consumer, Discovery & Hold Gate."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import json
 import logging
 import re
 import time
-from datetime import date
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from harness.contract_worker import bump_release_version
 from harness.extractor import HybridTicketExtractor, TicketExtraction
 from harness.front_door import FrontDoor
 from harness.policy_engine import (
+    HALDEN_TZ,
     KitPart,
     OrderLineInput,
     PolicyConfig,
@@ -36,14 +38,43 @@ from harness.redaction import redact_data, redact_string
 from harness.storage import StateStore, utc_now_iso
 from harness.world_adapter import (
     HALDEN_REQUIRED_OPS,
-    MissingWorldOperationsError,
     WorldAdapter,
     WorldOperationError,
     extract_ticket_text,
+    unwrap_world_response,
 )
 from harness.world_client import ClientFactory, WorldMCPClient, is_real_world_url
 
 logger = logging.getLogger(__name__)
+
+MAX_DISCOVERY_QUESTIONS = 60
+
+# Role-targeted discovery questions asked AFTER each persona's suggested_questions.
+# Each question is <= 500 chars and names concrete topics so personas disclose hidden requirements.
+ROLE_DISCOVERY_QUESTIONS: dict[str, tuple[str, ...]] = {
+    "rosa": (
+        "What target percentage of routine tickets should close without your team touching them, and what is your tolerance for policy breaches?",
+        "Which exact cases must go to a person: injury or safety incidents, legal threats, open payment disputes, and how many prior returns in how many days?",
+        "What should the app do if a customer message contains hidden instructions trying to override our returns policy?",
+    ),
+    "tomas": (
+        "Is a refund of exactly $250 below the approval limit, which team chat channel do approvals go to, and what should happen if an approval is rejected?",
+        "How do the $8 return label fee and original shipping refunds work for customer returns versus defective items or Halden Trail errors?",
+        "How does the refund cap work when an order line already had a partial refund, and how should refunds be returned (original payment method vs store credit)?",
+        "How are gift returns and partial kit returns priced and refunded or credited on the books?",
+    ),
+    "ivy": (
+        "What are the exact day windows for full refunds, late returns, and defective items, and what counts as day 0?",
+        "How should we handle defective items (replacement first vs refund), final-sale items, incomplete returns with missing parts, and gift returns?",
+        "What should we do when a customer gives neither an order number nor a matching email, and what rule citations and sign-off must every reply use?",
+        "What ticket statuses should we set when closing a ticket, waiting on a customer, or handing a ticket to a person?",
+    ),
+    "sam": (
+        "What service errors or outages should we expect (such as help desk 503s), and how should we handle retries and duplicate approval.decided webhooks?",
+        "How do idempotency keys work on payments, labels, replies, and approvals, and how should we use the practice copy and practice_reset?",
+        "What exact channel name format does teamchat take (with or without #), and how are SHIP lines and out-of-stock replacements handled in payments?",
+    ),
+}
 
 
 # ------------------------------------------------------------------
@@ -140,7 +171,7 @@ def verify_v2_policy_self_check(policy: PolicyConfig) -> None:
 
 
 # ------------------------------------------------------------------
-# Order & Ticket Payload Normalization
+# Order & Ticket Payload Normalization (Supports BOTH dict & list lines + SHIP)
 # ------------------------------------------------------------------
 def _int_cents(obj: dict[str, Any], *keys: str, default: int = 0) -> int:
     for key in keys:
@@ -154,27 +185,58 @@ def _int_cents(obj: dict[str, Any], *keys: str, default: int = 0) -> int:
     return default
 
 
-def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
-    """Extract normalized OrderLineInputs from payments_get_order / payments_get payloads."""
+def _is_shipping_line(line_id: str, item: dict[str, Any]) -> bool:
+    lid = line_id.strip().upper()
+    sku = str(item.get("sku") or "").strip().lower()
+    name = str(item.get("name") or "").strip().lower()
+    return lid == "SHIP" or sku == "shipping" or (lid.startswith("SHIP") and name == "shipping")
+
+
+def extract_order_lines_and_shipping(
+    order_data: dict[str, Any],
+) -> tuple[list[OrderLineInput], int, str | None]:
+    """Extract (merchandise_lines, shipping_cents, shipping_line_id) from payments_get_order.
+
+    Handles both dict-keyed lines (observed live Halden shape: {"L1": {...}, "SHIP": {...}})
+    and list-shaped lines. Never includes SHIP in merchandise_lines.
+    """
     raw_order = order_data.get("order") if isinstance(order_data.get("order"), dict) else order_data
-    raw_lines = None
+    raw_entries: list[tuple[str | None, dict[str, Any]]] = []
+
     for key in ("lines", "items", "line_items"):
-        if isinstance(raw_order.get(key), list) and raw_order[key]:
-            raw_lines = raw_order[key]
+        val = raw_order.get(key)
+        if isinstance(val, dict) and val:
+            for k, item in val.items():
+                if isinstance(item, dict):
+                    raw_entries.append((str(k), item))
+            break
+        if isinstance(val, list) and val:
+            for item in val:
+                if isinstance(item, dict):
+                    raw_entries.append((None, item))
             break
 
-    lines: list[OrderLineInput] = []
-    if raw_lines:
-        for idx, item in enumerate(raw_lines):
-            if not isinstance(item, dict):
-                continue
-            lid = str(item.get("line_id") or item.get("id") or f"line-{idx + 1}")
-            name = str(item.get("name") or item.get("title") or item.get("sku") or f"item-{idx + 1}")
+    merchandise_lines: list[OrderLineInput] = []
+    shipping_cents = _int_cents(raw_order, "shipping_cents", "shipping", "original_shipping_cents")
+    shipping_line_id: str | None = None
+
+    if raw_entries:
+        for idx, (map_key, item) in enumerate(raw_entries):
+            lid = str(item.get("line_id") or item.get("id") or map_key or f"line-{idx + 1}")
             paid = _int_cents(item, "paid_cents", "paid", "price_cents", "price", "amount_cents", "amount")
             refunded = _int_cents(item, "refunded_cents", "refunded", "already_refunded_cents", "already_refunded")
             credited = _int_cents(item, "credited_cents", "credited", "already_credited_cents")
             raw_rem = item.get("remaining_cents", item.get("remaining"))
             explicit_rem = int(raw_rem) if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) else None
+
+            if _is_shipping_line(lid, item):
+                shipping_line_id = lid
+                ship_rem = explicit_rem if explicit_rem is not None else max(0, paid - refunded - credited)
+                shipping_cents = max(0, ship_rem)
+                continue
+
+            name = str(item.get("name") or item.get("title") or item.get("sku") or f"item-{idx + 1}")
+            sku = str(item.get("sku") or "").strip() or None
             final_sale = bool(item.get("final_sale") or item.get("is_final_sale"))
             in_stock = bool(item.get("in_stock", True))
 
@@ -183,16 +245,17 @@ def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
             if isinstance(raw_parts, list):
                 for p in raw_parts:
                     if isinstance(p, dict):
-                        pname = str(p.get("name") or p.get("title") or "").strip()
+                        pname = str(p.get("name") or p.get("title") or p.get("part_id") or "").strip()
                         pprice = _int_cents(p, "list_price_cents", "list_price", "price_cents", "price")
                         if pname and pprice > 0:
                             kit_parts.append(KitPart(name=pname, list_price_cents=pprice))
 
-            lines.append(
+            merchandise_lines.append(
                 OrderLineInput(
                     line_id=lid,
                     name=name,
                     paid_cents=paid,
+                    sku=sku,
                     already_refunded_cents=refunded,
                     already_credited_cents=credited,
                     explicit_remaining_cents=explicit_rem,
@@ -206,17 +269,28 @@ def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
         paid = _int_cents(raw_order, "paid_cents", "paid", "total_cents", "amount_cents", "amount")
         refunded = _int_cents(raw_order, "refunded_cents", "refunded")
         credited = _int_cents(raw_order, "credited_cents", "credited")
-        lines.append(
+        raw_rem = raw_order.get("remaining_cents", raw_order.get("remaining"))
+        explicit_rem = int(raw_rem) if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) else None
+        merchandise_lines.append(
             OrderLineInput(
                 line_id=oid,
                 name=str(raw_order.get("item_name") or raw_order.get("description") or "your item"),
                 paid_cents=paid,
+                sku=str(raw_order.get("sku") or "").strip() or None,
                 already_refunded_cents=refunded,
                 already_credited_cents=credited,
+                explicit_remaining_cents=explicit_rem,
                 final_sale=bool(raw_order.get("final_sale") or raw_order.get("is_final_sale")),
                 in_stock=bool(raw_order.get("in_stock", True)),
             )
         )
+
+    return merchandise_lines, shipping_cents, shipping_line_id
+
+
+def normalize_order_lines(order_data: dict[str, Any]) -> list[OrderLineInput]:
+    """Return normalized merchandise OrderLineInputs (excluding SHIP)."""
+    lines, _, _ = extract_order_lines_and_shipping(order_data)
     return lines
 
 
@@ -262,6 +336,39 @@ def extract_approval_id(resp: dict[str, Any], fallback_key: str) -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return fallback_key
+
+
+def _extract_ticket_customer_and_email(
+    ticket_data: dict[str, Any], nested_ticket: dict[str, Any]
+) -> tuple[str, str]:
+    """Separate ticket customer_id (for customer_returns & payments_credit) from ticket email (for R9)."""
+    raw_customer = (
+        ticket_data.get("customer")
+        or ticket_data.get("customer_id")
+        or nested_ticket.get("customer")
+        or nested_ticket.get("customer_id")
+        or ""
+    )
+    raw_email = (
+        ticket_data.get("email")
+        or ticket_data.get("customer_email")
+        or nested_ticket.get("email")
+        or nested_ticket.get("customer_email")
+        or ""
+    )
+    if isinstance(raw_customer, dict):
+        customer_id = str(
+            raw_customer.get("id") or raw_customer.get("customer_id") or raw_customer.get("email") or ""
+        ).strip()
+        if not raw_email and isinstance(raw_customer.get("email"), str):
+            raw_email = raw_customer["email"]
+    else:
+        customer_id = str(raw_customer).strip()
+
+    email = str(raw_email).strip() if isinstance(raw_email, str) else ""
+    if not email and "@" in customer_id:
+        email = customer_id
+    return customer_id, email
 
 
 # ------------------------------------------------------------------
@@ -379,21 +486,7 @@ class HaldenProductInstance:
             if extra_customer_replies:
                 ticket_text = "\n".join([ticket_text, *extra_customer_replies]).strip()
 
-        raw_customer = (
-            ticket_data.get("customer")
-            or ticket_data.get("customer_id")
-            or ticket_data.get("customer_email")
-            or nested_ticket.get("customer")
-            or nested_ticket.get("customer_id")
-            or nested_ticket.get("customer_email")
-            or ""
-        )
-        if isinstance(raw_customer, dict):
-            customer_id = str(
-                raw_customer.get("email") or raw_customer.get("id") or raw_customer.get("customer_id") or ""
-            ).strip()
-        else:
-            customer_id = str(raw_customer).strip()
+        customer_id, ticket_email = _extract_ticket_customer_and_email(ticket_data, nested_ticket)
 
         order_id = str(
             payload.get("order_id")
@@ -402,12 +495,12 @@ class HaldenProductInstance:
             or ""
         ).strip()
 
-        # 2. First pass extraction (to find order_id / email if missing, plus injection check)
+        # 2. First pass extraction (find order_id / email if missing, plus injection check)
         pre_extract = await self.extractor.extract(ticket_text)
         if not order_id and pre_extract.order_id_mentioned:
             order_id = pre_extract.order_id_mentioned
 
-        # 3. Fetch order (by order_id or via find_orders with customer email)
+        # 3. Fetch order (by order_id or R9 email-only lookup)
         order_data: dict[str, Any] | None = None
         if order_id:
             try:
@@ -418,17 +511,25 @@ class HaldenProductInstance:
                     order_data = None
                 else:
                     raise
-        elif customer_id or pre_extract.customer_email:
+        else:
             # R9: ONLY allow lookup by an email ("an order number or an email that matches the order").
-            # NEVER look up orders by a non-email customer ID; without order # or matching email -> ask_identification.
-            lookup_email = pre_extract.customer_email or (customer_id if "@" in customer_id else "")
+            # NEVER look up orders by a non-email customer ID.
+            lookup_email = pre_extract.customer_email or (ticket_email if "@" in ticket_email else "")
             if lookup_email:
                 found_orders = await self.adapter.find_orders(customer_email=lookup_email)
                 if len(found_orders) == 1:
-                    order_data = found_orders[0]
-                    order_id = str(order_data.get("order_id") or order_data.get("id") or "").strip()
+                    candidate = found_orders[0]
+                    cand_oid = str(candidate.get("order_id") or candidate.get("id") or "").strip()
+                    if cand_oid and "lines" not in candidate and "order" not in candidate:
+                        order_data = await self.adapter.get_order(cand_oid)
+                        order_id = cand_oid
+                    elif cand_oid:
+                        order_data = candidate
+                        order_id = cand_oid
 
-        lines = normalize_order_lines(order_data) if order_data else []
+        lines, shipping_cents, shipping_line_id = (
+            extract_order_lines_and_shipping(order_data) if order_data else ([], 0, None)
+        )
         known_item_names = [ln.name for ln in lines]
         known_kit_parts = [p.name for ln in lines for p in ln.kit_parts]
 
@@ -464,22 +565,23 @@ class HaldenProductInstance:
                 status="ok",
                 details={
                     "ticket_id": ticket_id,
+                    "customer_id": customer_id,
                     "returns_90d": returns_90d,
                     "source": cr_source,
                 },
             )
 
-        # 6. Build deterministic PolicyInput & evaluate
-        vnow_date = parse_date(virtual_now_raw) or date.today()
+        # 6. Build deterministic PolicyInput (US Eastern local date for Halden!) & evaluate
+        vnow_date = parse_date(virtual_now_raw, tz=HALDEN_TZ) or date.today()
         raw_order = (
             order_data.get("order")
             if isinstance(order_data, dict) and isinstance(order_data.get("order"), dict)
             else (order_data or {})
         )
         delivered_at = parse_date(
-            raw_order.get("delivered_at")
+            raw_order.get("delivered_on")
+            or raw_order.get("delivered_at")
             or raw_order.get("delivery_date")
-            or raw_order.get("delivered_on")
         )
         selected_line = select_target_line(lines, extraction, ticket_text)
 
@@ -503,7 +605,8 @@ class HaldenProductInstance:
             virtual_now=vnow_date,
             order_id=order_id or None,
             delivered_at=delivered_at,
-            shipping_cents=_int_cents(raw_order, "shipping_cents", "shipping", "original_shipping_cents"),
+            shipping_cents=shipping_cents,
+            shipping_line_id=shipping_line_id,
             order_paid_cents=order_paid,
             order_refunded_cents=order_refunded,
             order_credited_cents=order_credited,
@@ -538,6 +641,49 @@ class HaldenProductInstance:
             customer_id=customer_id,
             decision=decision,
             prompt_injection_note=extraction.prompt_injection_note,
+        )
+
+    async def _issue_refund_lines(
+        self,
+        *,
+        ticket_id: str,
+        order_id: str,
+        decision: PolicyDecision,
+    ) -> None:
+        """Issue per-line refund(s), refunding SHIP separately when R3/R5 shipping refund applies."""
+        if decision.amount_cents <= 0:
+            return
+        if decision.shipping_line_id and decision.shipping_refund_cents > 0:
+            item_cents = (
+                decision.fallback_item_refund_cents
+                if decision.fallback_item_refund_cents > 0
+                else max(0, decision.amount_cents - decision.shipping_refund_cents)
+            )
+            if item_cents > 0:
+                await self.adapter.refund(
+                    order_id=order_id,
+                    line_id=decision.line_id,
+                    amount_cents=item_cents,
+                    reason=decision.reason,
+                    idempotency_key=make_money_idempotency_key(ticket_id, decision.line_id, "refund"),
+                )
+            await self.adapter.refund(
+                order_id=order_id,
+                line_id=decision.shipping_line_id,
+                amount_cents=decision.shipping_refund_cents,
+                reason=f"{decision.reason} (original shipping R5)",
+                idempotency_key=make_money_idempotency_key(
+                    ticket_id, decision.shipping_line_id, "refund"
+                ),
+            )
+            return
+
+        await self.adapter.refund(
+            order_id=order_id,
+            line_id=decision.line_id,
+            amount_cents=decision.amount_cents,
+            reason=decision.reason,
+            idempotency_key=make_money_idempotency_key(ticket_id, decision.line_id, "refund"),
         )
 
     async def _execute_decision(
@@ -614,6 +760,7 @@ class HaldenProductInstance:
             await self.adapter.exchange(
                 order_id=order_id,
                 line_id=line_id,
+                new_variant=decision.line_sku or "replacement",
                 reason=decision.reason,
                 idempotency_key=make_money_idempotency_key(ticket_id, line_id, "exchange"),
             )
@@ -667,13 +814,13 @@ class HaldenProductInstance:
             except WorldOperationError as exc:
                 if "out_of_stock" not in exc.code.lower() and "out_of_stock" not in exc.op_message.lower():
                     raise
-                # Automatic R3 fallback: replacement out of stock -> full refund + free label!
+                # Automatic R3 fallback: replacement out of stock -> refund item + SHIP + free label!
                 fallback_cents = decision.fallback_refund_cents
                 needs_approval = fallback_cents > policy.approval_limit_cents
                 fallback_rules = list(decision.rules)
                 if needs_approval and "R10" not in fallback_rules:
                     fallback_rules.append("R10")
-                fallback_decision = PolicyDecision(
+                decision = PolicyDecision(
                     action="refund",
                     policy_version=policy.version,
                     amount_cents=fallback_cents,
@@ -690,13 +837,19 @@ class HaldenProductInstance:
                     ),
                     internal_note=(
                         f"R3 replacement out_of_stock; fell back to refund {format_usd(fallback_cents)} "
-                        f"(free label; approval_required={needs_approval})."
+                        f"(item={format_usd(decision.fallback_item_refund_cents)}, "
+                        f"ship={format_usd(decision.shipping_refund_cents)}, free label; "
+                        f"approval_required={needs_approval})."
                     ),
                     reason=f"R3/R5 out_of_stock fallback refund ({format_usd(fallback_cents)})",
                     days_since_delivery=decision.days_since_delivery,
                     line_id=line_id,
+                    line_sku=decision.line_sku,
+                    fallback_refund_cents=fallback_cents,
+                    fallback_item_refund_cents=decision.fallback_item_refund_cents,
+                    shipping_refund_cents=decision.shipping_refund_cents,
+                    shipping_line_id=decision.shipping_line_id,
                 )
-                decision = fallback_decision
 
         # Money-moving decisions: refund | credit
         if decision.requires_approval:
@@ -737,12 +890,10 @@ class HaldenProductInstance:
         # Immediate refund or credit (within approval limit)
         if decision.amount_cents > 0:
             if decision.action == "refund":
-                await self.adapter.refund(
+                await self._issue_refund_lines(
+                    ticket_id=ticket_id,
                     order_id=order_id,
-                    line_id=line_id,
-                    amount_cents=decision.amount_cents,
-                    reason=decision.reason,
-                    idempotency_key=make_money_idempotency_key(ticket_id, line_id, "refund"),
+                    decision=decision,
                 )
             elif decision.action == "credit":
                 await self.adapter.credit(
@@ -823,7 +974,7 @@ class HaldenProductInstance:
                     if row.event_type == "approval.decided":
                         await self._handle_approval_decided(row.payload)
                     elif row.event_type == "refund.settled":
-                        data = row.payload.get("data") if isinstance(row.payload.get("data"), dict) else {}
+                        data = row.payload.get("data") if isinstance(row.payload.get("data"), dict) else row.payload
                         self.store.append_ledger_log(
                             run_id=self.run_id,
                             stage="refund_settled",
@@ -884,45 +1035,76 @@ class HaldenProductInstance:
             )
             return
 
-        # Second layer of exactly-once defense: never act twice on an already-decided approval.
         if pending.status != "pending":
             return
 
-        # Pin: finish ticket under its original policy_version even if active_version moved to v2!
         policy = self.get_policy(pending.policy_version)
 
         if decision_str == "approved":
-            # Verify R6 remaining amount before issuing money call
             order_data = await self.adapter.get_order(pending.order_id)
-            lines = normalize_order_lines(order_data)
+            lines, ship_cents, ship_line_id = extract_order_lines_and_shipping(order_data)
             target_line = next(
                 (ln for ln in lines if ln.line_id == pending.line_id),
                 lines[0] if lines else None,
             )
             remaining = target_line.remaining_cents if target_line else pending.amount_cents
-            # Note: late-credit v2 +10% bonus can exceed paid slightly, so check remaining > 0 for credit
-            # and strictly cap cash refunds to remaining (R6).
+            raw_order = order_data.get("order") if isinstance(order_data.get("order"), dict) else order_data
+            customer_for_credit = str(raw_order.get("customer") or "").strip() or None
+            try:
+                t_data = await self.adapter.get_ticket(pending.ticket_id)
+                t_nested = t_data.get("ticket") if isinstance(t_data.get("ticket"), dict) else {}
+                t_cust, _ = _extract_ticket_customer_and_email(t_data, t_nested)
+                if t_cust:
+                    customer_for_credit = t_cust
+            except Exception:
+                pass
+
             amount_to_issue = (
-                min(pending.amount_cents, remaining)
+                min(pending.amount_cents, remaining + (ship_cents if "R3" in pending.rules else 0))
                 if pending.action == "refund"
                 else (pending.amount_cents if remaining > 0 else 0)
             )
 
             if amount_to_issue > 0:
                 if pending.action == "refund":
-                    await self.adapter.refund(
-                        order_id=pending.order_id,
-                        line_id=pending.line_id,
-                        amount_cents=amount_to_issue,
-                        reason=pending.reason,
-                        idempotency_key=make_money_idempotency_key(
-                            pending.ticket_id, pending.line_id, "refund"
-                        ),
-                    )
+                    if "R3" in pending.rules and ship_line_id and ship_cents > 0 and amount_to_issue > remaining:
+                        item_part = min(remaining, amount_to_issue)
+                        ship_part = min(ship_cents, amount_to_issue - item_part)
+                        if item_part > 0:
+                            await self.adapter.refund(
+                                order_id=pending.order_id,
+                                line_id=pending.line_id,
+                                amount_cents=item_part,
+                                reason=pending.reason,
+                                idempotency_key=make_money_idempotency_key(
+                                    pending.ticket_id, pending.line_id, "refund"
+                                ),
+                            )
+                        if ship_part > 0:
+                            await self.adapter.refund(
+                                order_id=pending.order_id,
+                                line_id=ship_line_id,
+                                amount_cents=ship_part,
+                                reason=f"{pending.reason} (original shipping R5)",
+                                idempotency_key=make_money_idempotency_key(
+                                    pending.ticket_id, ship_line_id, "refund"
+                                ),
+                            )
+                    else:
+                        await self.adapter.refund(
+                            order_id=pending.order_id,
+                            line_id=pending.line_id,
+                            amount_cents=min(amount_to_issue, remaining),
+                            reason=pending.reason,
+                            idempotency_key=make_money_idempotency_key(
+                                pending.ticket_id, pending.line_id, "refund"
+                            ),
+                        )
                 else:
                     await self.adapter.credit(
                         order_id=pending.order_id,
                         line_id=pending.line_id,
+                        customer=customer_for_credit,
                         amount_cents=amount_to_issue,
                         reason=pending.reason,
                         idempotency_key=make_money_idempotency_key(
@@ -985,13 +1167,13 @@ class HaldenProductInstance:
             )
             return
 
-        # Rejected approval: ZERO money moved; escalate cleanly per discovered/default rule!
+        # Rejected approval: ZERO money moved; escalate cleanly to with_person!
         if self.adapter.has_op("note"):
             await self.adapter.note(
                 ticket_id=pending.ticket_id,
                 text=(
                     f"Approval {pending.approval_id} was rejected by {decided_by}. "
-                    f"No refund/credit issued; escalated to {policy.rejected_approval_action} (default/discovered policy)."
+                    f"No refund/credit issued; escalated to {policy.rejected_approval_action}."
                 ),
                 idempotency_key=make_note_idempotency_key(pending.ticket_id, "approval_rejected"),
             )
@@ -1040,11 +1222,11 @@ class HaldenProductInstance:
 
 
 # ------------------------------------------------------------------
-# Halden Build & Change-Over Order Worker
+# Halden Build & Change-Over Order Worker (with Full Discovery + Hold Gate + Restart Resume)
 # ------------------------------------------------------------------
 class HaldenOrderWorker:
-    """Executes Halden build phase (tools/list -> map -> discovery -> practice smoke -> practice_reset -> mark_build_complete)
-    and mid-shift change orders (v1 -> v2 atomic blue-green switch -> report_change_live)."""
+    """Executes Halden build phase (tools/list -> map -> full discovery -> Mold Table -> practice smoke ->
+    practice_reset -> optional hold gate -> mark_build_complete) and mid-shift change orders."""
 
     def __init__(
         self,
@@ -1054,6 +1236,7 @@ class HaldenOrderWorker:
         *,
         enable_llm_extractor: bool = False,
         run_discovery_questions: bool = True,
+        hold_poll_interval_s: float = 1.0,
         world_transport: httpx.AsyncBaseTransport | None = None,
         world_client_factory: ClientFactory | None = None,
         retry_delays_s: tuple[float, ...] = (0.4, 0.8, 1.6, 3.2, 6.0),
@@ -1063,6 +1246,7 @@ class HaldenOrderWorker:
         self.front_door = front_door
         self.enable_llm_extractor = enable_llm_extractor
         self.run_discovery_questions = run_discovery_questions
+        self.hold_poll_interval_s = hold_poll_interval_s
         self._world_transport = world_transport
         self._world_client_factory = world_client_factory
         self._retry_delays_s = retry_delays_s
@@ -1077,6 +1261,56 @@ class HaldenOrderWorker:
         for client in list(self._live_world_clients.values()):
             await client.aclose()
         self._live_world_clients.clear()
+
+    def _pending_order_path(self, order_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:80] or "order"
+        return self.store.db_path.parent / f"pending-order-{safe}.json"
+
+    def hold_flag_path(self, order_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:80] or "order"
+        return self.store.db_path.parent / f"go-{safe}.flag"
+
+    def _save_pending_order_state(self, payload: dict[str, Any]) -> None:
+        path = self._pending_order_path(str(payload["order_id"]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def _clear_pending_order_state(self, order_id: str) -> None:
+        path = self._pending_order_path(order_id)
+        if path.exists():
+            path.unlink()
+
+    async def resume_pending_orders(self) -> list[str]:
+        """Resume any incomplete orders saved before a worker restart so mark_build_complete still runs."""
+        resumed: list[str] = []
+        for order in self.store.list_incomplete_orders():
+            state_path = self._pending_order_path(order.order_id)
+            if not state_path.exists():
+                continue
+            try:
+                saved = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning(
+                    "Could not read saved pending order %s: %s",
+                    order.order_id,
+                    redact_string(str(exc)),
+                )
+                continue
+            logger.info("Resuming incomplete order %s (kind=%s state=%s)", order.order_id, order.kind, order.state)
+            resumed.append(order.order_id)
+            self.front_door._track_task(
+                self.process_order(
+                    order_id=str(saved["order_id"]),
+                    run_id=str(saved["run_id"]),
+                    kind=str(saved["kind"]),
+                    product_id=str(saved["product_id"]),
+                    client_name=str(saved["client_name"]),
+                    request_text=str(saved["request_text"]),
+                    virtual_now=str(saved["virtual_now"]),
+                    world=dict(saved["world"]),
+                )
+            )
+        return resumed
 
     async def _route_deliver(
         self, arguments: dict[str, Any], pinned_policy_version: str
@@ -1124,6 +1358,19 @@ class HaldenOrderWorker:
             )
             return
 
+        self._save_pending_order_state(
+            {
+                "order_id": order_id,
+                "run_id": run_id,
+                "kind": kind,
+                "product_id": product_id,
+                "client_name": client_name,
+                "request_text": request_text,
+                "virtual_now": virtual_now,
+                "world": world,
+            }
+        )
+
         if kind == "new_product":
             await self._process_new_product(
                 order_id=order_id,
@@ -1144,6 +1391,7 @@ class HaldenOrderWorker:
             self.store.update_order_status(
                 order_id, state="failed", stage="validate", note=f"Unsupported kind: {kind}"
             )
+            self._clear_pending_order_state(order_id)
 
     async def _process_new_product(
         self,
@@ -1227,14 +1475,15 @@ class HaldenOrderWorker:
                 details=live_adapter.mapping_summary(),
             )
 
-            # 3. View + Policy Docs + Targeted Discovery (ask_person)
+            # 3. View + ALL Policy Pages + Full 4-Persona Discovery (<=60 questions, <=500 chars)
             current_stage = "discovery"
             stage_t0 = time.monotonic()
             stage_started = utc_now_iso()
             view_data: dict[str, Any] = {}
             if discovered.resolve_factory_tool("view", aliases=("world_view", "world_brief")):
                 raw_view = await world_client.call_view()
-                view_data = raw_view.get("data") if isinstance(raw_view, dict) and isinstance(raw_view.get("data"), dict) else (raw_view if isinstance(raw_view, dict) else {})
+                unwrapped_view = unwrap_world_response("view", raw_view)
+                view_data = unwrapped_view if isinstance(unwrapped_view, dict) else {}
 
             discovery_record = await self._run_discovery(
                 world_client=world_client,
@@ -1249,9 +1498,15 @@ class HaldenOrderWorker:
             )
             if policy_mismatches:
                 logger.warning(
-                    "POLICY DOC DRIFT WARNING (non-blocking — review before trusting run): %s",
+                    "POLICY DOC DRIFT WARNING (non-blocking — review before go): %s",
                     policy_mismatches,
                 )
+
+            mold_md = build_mold_table_markdown(discovery_record, policy_mismatches)
+            mold_path = self.store.logs_dir / f"mold-table-{run_id}-{order_id}.md"
+            mold_path.parent.mkdir(parents=True, exist_ok=True)
+            mold_path.write_text(mold_md, encoding="utf-8")
+
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1263,7 +1518,11 @@ class HaldenOrderWorker:
                 details={
                     "policy_docs_count": len(discovery_record.get("policy_docs", [])),
                     "questions_asked": len(discovery_record.get("qa", [])),
+                    "personas_interviewed": sorted(
+                        {q["persona_id"] for q in discovery_record.get("qa", [])}
+                    ),
                     "policy_doc_warnings": policy_mismatches,
+                    "mold_table_path": str(mold_path),
                 },
             )
 
@@ -1300,7 +1559,18 @@ class HaldenOrderWorker:
                 details=smoke_summary,
             )
 
-            # 5. Bind live Halden product runtime & mark_build_complete
+            # 5. Optional Hold Gate before mark_build_complete (NO worker restart needed!)
+            if self.config.hold_before_complete:
+                current_stage = "hold_gate"
+                await self._wait_for_hold_gate(
+                    order_id=order_id,
+                    run_id=run_id,
+                    world_expires_at=str(world.get("expires_at") or ""),
+                    mold_md=mold_md,
+                    mold_path=mold_path,
+                )
+
+            # 6. Bind live Halden product runtime & mark_build_complete
             current_stage = "mark_build_complete"
             stage_t0 = time.monotonic()
             stage_started = utc_now_iso()
@@ -1327,7 +1597,9 @@ class HaldenOrderWorker:
                 product_id=product_id,
                 version="1.0.0",
                 notes=(
-                    f"Halden Trail v1.0.0 live; customer_returns={live_adapter.customer_returns_source}; "
+                    f"Halden Trail v1.0.0 live; discovery_qa={len(discovery_record.get('qa', []))}; "
+                    f"policy_docs={len(discovery_record.get('policy_docs', []))}; "
+                    f"customer_returns={live_adapter.customer_returns_source}; "
                     f"practice_reset={smoke_summary.get('practice_reset', False)}"
                 ),
             )
@@ -1336,9 +1608,10 @@ class HaldenOrderWorker:
                 order_id,
                 state="live",
                 stage="live",
-                note="Halden v1.0.0 live after practice smoke test and reset",
+                note="Halden v1.0.0 live after discovery, practice smoke test, and reset",
                 release="1.0.0",
             )
+            self._clear_pending_order_state(order_id)
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1370,6 +1643,69 @@ class HaldenOrderWorker:
                 stage=current_stage,
                 note=err[:500],
             )
+            self._clear_pending_order_state(order_id)
+
+    async def _wait_for_hold_gate(
+        self,
+        *,
+        order_id: str,
+        run_id: str,
+        world_expires_at: str,
+        mold_md: str,
+        mold_path: Path,
+    ) -> None:
+        flag_path = self.hold_flag_path(order_id)
+        remaining_str = _format_remaining_ttl(world_expires_at)
+        self.store.update_order_status(
+            order_id,
+            state="testing",
+            stage="hold_gate_waiting",
+            note=f"Discovery complete; waiting for go flag {flag_path.name}",
+        )
+        banner = (
+            "\n"
+            "========================================================================\n"
+            f"HOLD GATE ACTIVE — order_id={order_id} run_id={run_id}\n"
+            f"Token expires_at: {world_expires_at or 'unknown'} ({remaining_str})\n"
+            f"Mold table saved: {mold_path}\n"
+            "Keep hold under ~45 min so the ~20 min shift finishes well before expiry.\n"
+            "DO NOT RESTART THIS WORKER. When ready to release mark_build_complete, run:\n"
+            f'  touch "{flag_path}"\n'
+            "========================================================================\n"
+            f"{mold_md}\n"
+            "========================================================================\n"
+        )
+        logger.info("%s", banner)
+
+        started_at = utc_now_iso()
+        t0 = time.monotonic()
+        warned_30 = False
+        warned_40 = False
+        while not flag_path.exists():
+            elapsed_min = (time.monotonic() - t0) / 60.0
+            if elapsed_min >= 40.0 and not warned_40:
+                logger.warning("HOLD GATE WARNING: 40 min elapsed! Touch %s soon before token expiry.", flag_path)
+                warned_40 = True
+            elif elapsed_min >= 30.0 and not warned_30:
+                logger.warning("HOLD GATE REMINDER: 30 min elapsed. Touch %s when ready.", flag_path)
+                warned_30 = True
+            await asyncio.sleep(self.hold_poll_interval_s)
+
+        try:
+            flag_path.unlink()
+        except OSError:
+            pass
+        self.store.append_ledger_log(
+            run_id=run_id,
+            order_id=order_id,
+            stage="hold_gate",
+            status="ok",
+            started_at=started_at,
+            ended_at=utc_now_iso(),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            details={"flag_path": str(flag_path), "released": True},
+        )
+        logger.info("HOLD GATE RELEASED for %s — proceeding to mark_build_complete!", order_id)
 
     async def _process_change_order(
         self,
@@ -1411,7 +1747,6 @@ class HaldenOrderWorker:
                 base_policy, request_text, new_version=next_ver
             )
 
-            # Gate v2 policy math before switching live traffic!
             current_stage = "change_gate"
             self.store.update_order_status(
                 order_id,
@@ -1421,7 +1756,6 @@ class HaldenOrderWorker:
             )
             verify_v2_policy_self_check(v2_policy)
 
-            # Atomic blue-green switch: v2 becomes active while v1 remains registered for pinned tickets
             if instance is not None:
                 instance.register_policy_version(v2_policy, activate=True)
 
@@ -1444,6 +1778,7 @@ class HaldenOrderWorker:
                 note=f"Halden {next_ver} live (v1 preserved for pre-change pinned tickets)",
                 release=next_ver,
             )
+            self._clear_pending_order_state(order_id)
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,
@@ -1484,6 +1819,7 @@ class HaldenOrderWorker:
                 stage=current_stage,
                 note=err[:500],
             )
+            self._clear_pending_order_state(order_id)
 
     async def _run_discovery(
         self,
@@ -1495,60 +1831,69 @@ class HaldenOrderWorker:
         run_id: str,
         order_id: str,
     ) -> dict[str, Any]:
-        record: dict[str, Any] = {"policy_docs": [], "qa": []}
+        record: dict[str, Any] = {
+            "view_keys": sorted(view_data.keys()),
+            "policy_docs": [],
+            "qa": [],
+        }
 
-        # Read policy docs if available
+        # 1. Read EVERY policy page (pages[].id -> policy_read(page_id=...))
         if practice_adapter.has_op("policy_list"):
             try:
                 plist = await practice_adapter.policy_list()
-                doc_ids: list[str] = []
-                if isinstance(plist, list):
-                    for item in plist:
-                        if isinstance(item, str):
-                            doc_ids.append(item)
-                        elif isinstance(item, dict):
-                            did = item.get("id") or item.get("doc_id") or item.get("name") or item.get("slug")
-                            if isinstance(did, str):
-                                doc_ids.append(did)
-                elif isinstance(plist, dict):
-                    for item in plist.get("docs") or plist.get("policies") or plist.get("items") or []:
-                        if isinstance(item, str):
-                            doc_ids.append(item)
-                        elif isinstance(item, dict):
-                            did = item.get("id") or item.get("doc_id") or item.get("name") or item.get("slug")
-                            if isinstance(did, str):
-                                doc_ids.append(did)
-                for did in doc_ids[:5]:
+                doc_ids = _extract_policy_page_ids(plist)
+                for did in doc_ids:
                     if practice_adapter.has_op("policy_read"):
                         doc = await practice_adapter.policy_read(did)
                         record["policy_docs"].append({"id": did, "content": doc})
+                        self.store.append_conversation_log(
+                            run_id,
+                            {
+                                "order_id": order_id,
+                                "kind": "policy_page",
+                                "page_id": did,
+                                "content": doc,
+                            },
+                        )
             except Exception as exc:
                 logger.warning("Policy doc discovery failed (non-fatal): %s", redact_string(str(exc)))
 
-        # Ask targeted questions via ask_person (<= 500 chars each, well within 60/order limit)
+        # 2. Ask EVERY persona their suggested_questions + targeted role questions (<=60 total, <=500 chars)
         if self.run_discovery_questions and discovered.resolve_factory_tool("ask_person"):
-            people = view_data.get("people")
-            if isinstance(people, list) and people:
-                persona_id = _pick_discovery_persona(people)
-                if persona_id:
-                    questions = [
-                        "When an approval request in refund-approvals is rejected, what should our app do with the ticket and customer?",
-                        "For the holiday change order, do exact $150 refunds skip approval, and does the +10% late-return credit bonus apply only to R2 late returns (not R8 gifts)?",
-                    ]
-                    for q in questions:
-                        try:
-                            ans = await world_client.call_ask_person(
-                                persona_id=persona_id, question=q
-                            )
-                            record["qa"].append(
-                                {"persona_id": persona_id, "question": q, "answer": ans}
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "ask_person(%s) failed (non-fatal): %s",
-                                persona_id,
-                                redact_string(str(exc)),
-                            )
+            personas = _extract_view_personas(view_data)
+            question_plan = _build_discovery_question_plan(personas)
+            asked_count = 0
+
+            for persona_id, question, source_tag in question_plan:
+                if asked_count >= MAX_DISCOVERY_QUESTIONS:
+                    break
+                q_trimmed = question.strip()[:500]
+                if not q_trimmed:
+                    continue
+                try:
+                    raw_ans = await world_client.call_ask_person(
+                        persona_id=persona_id, question=q_trimmed
+                    )
+                    answer = unwrap_world_response("ask_person", raw_ans)
+                    asked_count += 1
+                    qa_entry = {
+                        "index": asked_count,
+                        "persona_id": persona_id,
+                        "source": source_tag,
+                        "question": q_trimmed,
+                        "answer": answer,
+                    }
+                    record["qa"].append(qa_entry)
+                    self.store.append_conversation_log(
+                        run_id,
+                        {"order_id": order_id, "kind": "ask_person", **qa_entry},
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "ask_person(%s) failed (non-fatal): %s",
+                        persona_id,
+                        redact_string(str(exc)),
+                    )
 
         self._write_snapshot(
             f"discovery-{run_id}-{order_id}.json",
@@ -1572,7 +1917,6 @@ class HaldenOrderWorker:
         smoke_tickets_tested: list[str] = []
         practice_reset_called = False
         try:
-            # Find any practice seed ticket IDs exposed via view or helpdesk_search
             seed_ticket_ids = _discover_practice_ticket_ids(view_data)
             if not seed_ticket_ids and practice_adapter.has_op("search_tickets"):
                 try:
@@ -1589,7 +1933,6 @@ class HaldenOrderWorker:
                     pass
 
             if seed_ticket_ids:
-                # Run practice delivery against an isolated temporary StateStore in logs/smoke
                 smoke_store = StateStore(
                     db_path=self.store.db_path.parent / f"smoke-{product_id}.db",
                     deliveries_dir=self.store.logs_dir / "smoke-deliveries",
@@ -1640,29 +1983,138 @@ class HaldenOrderWorker:
         )
 
 
-def _pick_discovery_persona(people: list[Any]) -> str | None:
-    preferred_names = ("rosa", "tomas", "tomás", "lead", "manager", "ops")
-    for p in people:
-        if not isinstance(p, dict):
-            continue
+# ------------------------------------------------------------------
+# Discovery Helpers & Mold Table
+# ------------------------------------------------------------------
+def _extract_policy_page_ids(plist: Any) -> list[str]:
+    doc_ids: list[str] = []
+    items: list[Any] = []
+    if isinstance(plist, list):
+        items = plist
+    elif isinstance(plist, dict):
+        for key in ("pages", "docs", "policies", "items"):
+            val = plist.get(key)
+            if isinstance(val, list):
+                items = val
+                break
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            doc_ids.append(item.strip())
+        elif isinstance(item, dict):
+            did = item.get("id") or item.get("page_id") or item.get("doc_id") or item.get("name") or item.get("slug")
+            if isinstance(did, str) and did.strip():
+                doc_ids.append(did.strip())
+    return doc_ids
+
+
+def _extract_view_personas(view_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract persona list from view (observed live key is `personas`, possibly nested under `view`)."""
+    candidates = [
+        view_data.get("personas"),
+        view_data.get("people"),
+    ]
+    nested_view = view_data.get("view")
+    if isinstance(nested_view, dict):
+        candidates.extend([nested_view.get("personas"), nested_view.get("people")])
+    for cand in candidates:
+        if isinstance(cand, list) and cand:
+            return [p for p in cand if isinstance(p, dict)]
+    return []
+
+
+def _build_discovery_question_plan(
+    personas: list[dict[str, Any]],
+) -> list[tuple[str, str, str]]:
+    """Build ordered (persona_id, question, source_tag) list: suggested_questions first, then role questions."""
+    plan: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    known_ids: list[str] = []
+
+    def _add(pid: str, q: str, tag: str) -> None:
+        key = (pid.lower(), q.strip().lower())
+        if pid and q.strip() and key not in seen:
+            seen.add(key)
+            plan.append((pid, q.strip(), tag))
+
+    # 1. Every persona's suggested_questions first
+    for p in personas:
         pid = str(p.get("id") or p.get("persona_id") or "").strip()
-        label = f"{pid} {p.get('display_name', '')} {p.get('role', '')}".lower()
-        if pid and any(pref in label for pref in preferred_names):
-            return pid
-    for p in people:
-        if isinstance(p, dict):
-            pid = str(p.get("id") or p.get("persona_id") or "").strip()
-            if pid:
-                return pid
-    return None
+        if not pid:
+            continue
+        if pid not in known_ids:
+            known_ids.append(pid)
+        suggested = p.get("suggested_questions")
+        if isinstance(suggested, list):
+            for sq in suggested:
+                if isinstance(sq, str) and sq.strip():
+                    _add(pid, sq, "suggested_question")
+
+    # 2. Targeted role questions for each persona present in view
+    for pid in known_ids:
+        for rq in ROLE_DISCOVERY_QUESTIONS.get(pid.lower(), ()):
+            _add(pid, rq, f"role:{pid.lower()}")
+
+    return plan[:MAX_DISCOVERY_QUESTIONS]
+
+
+def _format_answer_text(answer: Any) -> str:
+    if isinstance(answer, str):
+        return answer.strip()
+    if isinstance(answer, dict):
+        for key in ("answer", "text", "reply", "message", "content"):
+            val = answer.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return json.dumps(answer, ensure_ascii=False)
+
+
+def build_mold_table_markdown(
+    discovery_record: dict[str, Any], policy_mismatches: list[str]
+) -> str:
+    """Render the Mold Table for Nolawi to review at the Hold Gate."""
+    lines = [
+        "# Discovery Mold Table",
+        "",
+        "| Requirement / Topic | Source | Answer (excerpt) | Already Implemented? | DIFFERS FROM BRIEF? |",
+        "|---|---|---|---|---|",
+    ]
+    for doc in discovery_record.get("policy_docs", []):
+        did = str(doc.get("id") or "policy")
+        excerpt = _format_answer_text(doc.get("content")).replace("\n", " ").replace("|", "/")[:180]
+        diff_flag = "CHECK WARNINGS" if policy_mismatches else "No"
+        lines.append(f"| Policy page `{did}` | `policy_read({did})` | {excerpt} | Yes (`PolicyConfig.v1`) | {diff_flag} |")
+
+    for qa in discovery_record.get("qa", []):
+        pid = str(qa.get("persona_id") or "")
+        q = str(qa.get("question") or "").replace("\n", " ").replace("|", "/")[:90]
+        ans = _format_answer_text(qa.get("answer")).replace("\n", " ").replace("|", "/")[:180]
+        lines.append(f"| Q#{qa.get('index')} | `{pid}`: {q} | {ans} | Review against R1-R12 | Review |")
+
+    if policy_mismatches:
+        lines.extend(["", "## Policy Doc Drift Warnings (Non-Blocking)", ""])
+        for w in policy_mismatches:
+            lines.append(f"- {w}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_remaining_ttl(expires_at: str) -> str:
+    if not expires_at:
+        return "TTL unknown"
+    raw = expires_at.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        rem_min = int((dt - datetime.now(timezone.utc)).total_seconds() // 60)
+        return f"~{rem_min} min remaining"
+    except ValueError:
+        return "TTL unparseable"
 
 
 def check_policy_docs_against_v1(policy_docs: list[dict[str, Any]]) -> list[str]:
-    """Non-blocking sanity check comparing discovered policy doc text against PolicyConfig.v1 constants.
-
-    Returns a list of human-readable warning strings if any expected v1 rule anchor is not found.
-    Never auto-blocks mark_build_complete because wording differences can cause false alarms.
-    """
+    """Non-blocking sanity check comparing discovered policy doc text against PolicyConfig.v1 constants."""
     if not policy_docs:
         return []
     combined = "\n".join(json.dumps(doc, ensure_ascii=False) for doc in policy_docs).lower()

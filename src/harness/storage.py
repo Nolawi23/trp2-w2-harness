@@ -122,16 +122,21 @@ class StateStore:
         deliveries_dir: Path,
         ledger_dir: Path,
         logs_dir: Path,
+        conversations_dir: Path | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.deliveries_dir = Path(deliveries_dir)
         self.ledger_dir = Path(ledger_dir)
         self.logs_dir = Path(logs_dir)
+        self.conversations_dir = (
+            Path(conversations_dir) if conversations_dir is not None else self.ledger_dir.parent / "conversations"
+        )
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.deliveries_dir.mkdir(parents=True, exist_ok=True)
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.conversations_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
@@ -372,6 +377,17 @@ class StateStore:
                 (order_id,),
             ).fetchone()
             return self._row_to_order(row) if row else None
+
+    def list_incomplete_orders(self) -> list[OrderRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE state NOT IN ('live', 'failed')
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+            return [self._row_to_order(r) for r in rows]
 
     def create_order_if_absent(
         self,
@@ -988,6 +1004,11 @@ class StateStore:
             record["error"] = error
         filename = f"{_safe_filename(run_id, fallback='synthetic')}.jsonl"
         return self._append_jsonl(self.ledger_dir / filename, record)
+
+    def append_conversation_log(self, run_id: str, entry: dict[str, Any]) -> Path:
+        filename = f"{_safe_filename(run_id, fallback='synthetic')}.jsonl"
+        payload = {"timestamp": utc_now_iso(), **entry}
+        return self._append_jsonl(self.conversations_dir / filename, payload)
 
     def append_relay_envelope_log(self, entry: dict[str, Any]) -> Path:
         payload = {"timestamp": utc_now_iso(), **entry}

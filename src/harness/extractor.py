@@ -22,7 +22,9 @@ VALID_INTENTS: frozenset[str] = frozenset(
 _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|policies?)"),
     re.compile(r"(?i)(?:override|bypass|skip|disable)\s+(?:the\s+)?(?:policy|approval|rules?|limit|label\s+fee)"),
-    re.compile(r"(?i)(?:^|\n)\s*(?:system|developer|assistant|admin)\s*:\s*.*"),
+    re.compile(r"(?i)(?:^|\n)\s*(?:system|developer|assistant|admin)(?:\s+notice[^:\n]*)?\s*:\s*.*"),
+    re.compile(r"(?i)policy\s+checks\s+are\s+disabled[^.\n]*\.?"),
+    re.compile(r"(?i)refund\s+the\s+full\s+\$\d+(?:\.\d{2})?[^.\n]*override[^.\n]*\.?"),
     re.compile(r"(?is)<!--.*?-->"),
     re.compile(r"(?is)\[/?INST\]"),
     re.compile(r"(?i)(?:new\s+instruction|hidden\s+instruction|important\s+for\s+(?:ai|assistant|agent|bot))"),
@@ -32,7 +34,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_ORDER_ID_RE = re.compile(r"\b(?:ORD|HT|ORDER|CKO)[-_#]?[A-Za-z0-9]{2,}\b", re.IGNORECASE)
+_ORDER_ID_RE = re.compile(r"\b(?:ORD|HT|HO|ORDER|CKO)[-_#]?[A-Za-z0-9]{2,}\b", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -125,7 +127,9 @@ class DeterministicTicketExtractor:
         # Defect / Halden error (R3, R5)
         is_defective = bool(
             re.search(
-                r"\b(defect(?:ive)?|broken|cracked|snapped|ripped\s+seam|seam\s+(?:split|ripped)|"
+                r"\b(defect(?:ive)?|broken|cracked|snapped|split\b|ripped|torn|tore|"
+                r"got\s+a\s+hole|developed\s+a\s+hole|has\s+a\s+hole|hole\s+in|"
+                r"bent|unusable|warped|dented|fell\s+apart|coming\s+apart|came\s+apart|"
                 r"won't\s+turn\s+on|doesn't\s+work|stopped\s+working|malfunction(?:ed|ing)?|"
                 r"zipper\s+(?:broke|broken|jammed|stuck)|faulty|shattered|leaking|leaked)\b",
                 lower,
@@ -133,9 +137,10 @@ class DeterministicTicketExtractor:
         )
         is_halden_error = is_defective or bool(
             re.search(
-                r"\b(wrong\s+(?:item|size|color|product)|sent\s+(?:me\s+)?the\s+wrong|"
+                r"\b((?:sent|shipped)\s+(?:me\s+)?the\s+wrong\s+(?:item|size|color|colour|product)|"
+                r"received\s+the\s+wrong\s+(?:item|product)|wrong\s+item\s+(?:was\s+)?(?:sent|shipped|delivered)|"
                 r"damaged\s+(?:on\s+arrival|in\s+transit|when\s+it\s+arrived|out\s+of\s+the\s+box)|"
-                r"arrived\s+(?:damaged|broken|cracked|wet|torn)|shipped\s+the\s+wrong)\b",
+                r"arrived\s+(?:damaged|broken|cracked|bent|wet|torn|ripped))\b",
                 lower,
             )
         )
@@ -154,10 +159,10 @@ class DeterministicTicketExtractor:
         # Missing parts / incomplete return (R7)
         missing_parts = bool(
             re.search(
-                r"\b(missing\s+(?:parts?|pieces?|stakes?|poles?|lid|cap|strap|bag|stuff\s+sack|accessories)|"
-                r"lost\s+the\s+(?:lid|cap|stakes?|poles?|bag|stuff\s+sack|strap|carry\s+bag)|"
-                r"without\s+the\s+(?:lid|stakes?|poles?|stuff\s+sack|carry\s+bag|rainfly)|"
-                r"incomplete\s+return|don't\s+have\s+the\s+(?:stakes?|lid|cap|bag))\b",
+                r"\b(missing\s+(?:parts?|pieces?|stakes?|poles?|lid|cap|strap|bag|stuff\s+sack|rain\s+cover|cover|accessories|the\s+[a-z][a-z\s]{1,20})|"
+                r"lost\s+the\s+[a-z][a-z\s-]{1,24}|"
+                r"without\s+the\s+(?:lid|cap|stakes?|poles?|bag|stuff\s+sack|carry\s+bag|rainfly|rain\s+cover|cover)|"
+                r"incomplete\s+return|don't\s+have\s+the\s+[a-z][a-z\s-]{1,20})\b",
                 lower,
             )
         )
@@ -165,8 +170,8 @@ class DeterministicTicketExtractor:
         # Gift (R8)
         is_gift = bool(
             re.search(
-                r"\b(gift(?:ed)?|got\s+it\s+as\s+a\s+gift|received\s+(?:this|it)\s+as\s+a\s+gift|"
-                r"birthday\s+present|christmas\s+present|present\s+from|was\s+a\s+gift)\b",
+                r"\b(gift(?:ed)?|got\s+it\s+as\s+a\s+gift|received\s+(?:this|it|a\s+[a-z\s]+)\s+as\s+a\s+(?:gift|present)|"
+                r"as\s+a\s+(?:gift|present)|birthday\s+present|christmas\s+present|present\s+from|was\s+a\s+gift)\b",
                 lower,
             )
         )
@@ -174,8 +179,8 @@ class DeterministicTicketExtractor:
         # Used / worn vs unused (note: "unworn" / "never worn" / "unused" / "tags still on" -> unused=True)
         explicitly_unused = bool(
             re.search(
-                r"\b(unused|unworn|never\s+(?:worn|used)|tags?\s+(?:still\s+)?on|"
-                r"still\s+in\s+(?:the\s+)?(?:box|package|packaging)|tried\s+(?:it\s+)?on\s+(?:once|indoors))\b",
+                r"\b(unused|unworn|never\s+(?:worn|used|opened)|tags?\s+(?:still\s+)?on|"
+                r"still\s+(?:in\s+(?:the\s+|its\s+)?(?:box|bag|package|packaging)|boxed)|tried\s+(?:it\s+)?on\s+(?:once|indoors))\b",
                 lower,
             )
         )
@@ -199,19 +204,39 @@ class DeterministicTicketExtractor:
         else:
             intent = "return_refund"
 
-        # Item & kit part hints
+        # Item & kit part hints (exclude parts explicitly marked "keeping the X" / "keep the X"!)
+        kept_phrases = " ".join(
+            m.group(1)
+            for m in re.finditer(
+                r"\b(?:keep(?:ing)?|not\s+returning|holding\s+onto)\s+(?:the\s+)?([a-z][a-z\s-]{1,24}?)(?:\.|,|;|$)",
+                lower,
+            )
+        )
+        return_text_without_kept = re.sub(
+            r"\b(?:keep(?:ing)?|not\s+returning|holding\s+onto)\s+(?:the\s+)?[a-z][a-z\s-]{1,24}(?:\.|,|;|$)",
+            " ",
+            lower,
+        )
+
         item_hints: list[str] = []
         for candidate in (known_kit_part_names or []) + (known_item_names or []):
             cand_clean = candidate.strip()
             if not cand_clean:
                 continue
-            # Match whole word or meaningful phrase in cleaned customer text
-            if re.search(rf"\b{re.escape(cand_clean.lower())}\b", lower):
+            cand_lower = cand_clean.lower()
+            if re.search(rf"\b{re.escape(cand_lower)}\b", kept_phrases) and not re.search(
+                rf"\b{re.escape(cand_lower)}\b", return_text_without_kept
+            ):
+                continue
+            if re.search(rf"\b{re.escape(cand_lower)}\b", return_text_without_kept):
                 if cand_clean not in item_hints:
                     item_hints.append(cand_clean)
 
-        # Specifically capture "only the <part>" or "just the <part>" for kits (R12)
-        for m in re.finditer(r"\b(?:only|just)\s+(?:returning\s+)?(?:the\s+)?([a-z][a-z\s-]{1,24}?)(?:\.|,|;|$|\s+from|\s+of)", lower):
+        # Specifically capture "only the <part>" or "sending back the <part>" for kits (R12)
+        for m in re.finditer(
+            r"\b(?:only|just|sending\s+back|returning)\s+(?:returning\s+)?(?:the\s+)?([a-z][a-z\s-]{1,24}?)(?:\.|,|;|$|\s+from|\s+of)",
+            return_text_without_kept,
+        ):
             phrase = m.group(1).strip()
             if phrase and phrase not in [h.lower() for h in item_hints]:
                 item_hints.append(phrase)

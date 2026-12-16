@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable optional LLM JSON-only text extraction alongside deterministic safety rules.",
     )
+    parser.add_argument(
+        "--hold-before-complete",
+        action="store_true",
+        help="Pause after discovery & mold table and wait for state/go-<order_id>.flag before mark_build_complete.",
+    )
     return parser
 
 
@@ -88,6 +93,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str,
         data_dir=args.data_dir,
         poll_wait_s=args.poll_wait_s,
         poll_concurrency=args.poll_concurrency,
+        hold_before_complete=bool(args.hold_before_complete),
     )
     return config, args.log_level, bool(args.enable_llm_extractor)
 
@@ -100,6 +106,7 @@ async def _run_worker(
         deliveries_dir=config.deliveries_dir,  # type: ignore[arg-type]
         ledger_dir=config.ledger_dir,  # type: ignore[arg-type]
         logs_dir=config.logs_dir,  # type: ignore[arg-type]
+        conversations_dir=config.conversations_dir,
     )
     front_door = FrontDoor(config, store)
     halden_worker: HaldenOrderWorker | None = None
@@ -111,6 +118,7 @@ async def _run_worker(
             enable_llm_extractor=enable_llm_extractor,
         )
         front_door.order_runner = halden_worker
+        await halden_worker.resume_pending_orders()
 
     worker = RelayWorker(config, store, front_door, relay_key=relay_key)
 

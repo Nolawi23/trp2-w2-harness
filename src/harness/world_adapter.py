@@ -122,12 +122,14 @@ ToolCaller = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
 def unwrap_world_response(operation: str, raw: Any) -> Any:
-    """Unwrap Sim Hours {ok, data, error, grade} response wrapper cleanly."""
+    """Unwrap Sim Hours {ok, data, error, grade} AND inner service {status, result} envelopes cleanly."""
     if not isinstance(raw, dict):
         return raw
-    if "ok" in raw:
-        if raw.get("ok") is False:
-            err = raw.get("error")
+
+    cur: Any = raw
+    if "ok" in cur:
+        if cur.get("ok") is False:
+            err = cur.get("error")
             if isinstance(err, dict):
                 code = str(err.get("code") or err.get("error") or "world_error")
                 msg = str(err.get("message") or err.get("detail") or code)
@@ -138,10 +140,30 @@ def unwrap_world_response(operation: str, raw: Any) -> Any:
                 code = "world_error"
                 msg = str(err or "World tool returned ok=false")
             raise WorldOperationError(operation, code, msg, raw=raw)
-        if "data" in raw and raw["data"] is not None:
-            return raw["data"]
-        return raw
-    return raw
+        if "data" in cur and cur["data"] is not None:
+            cur = cur["data"]
+
+    # Unwrap inner Sim Hours service-call wrapper: {"status": "ok", "result": {...}, ...}
+    if isinstance(cur, dict):
+        inner_status = str(cur.get("status") or "").lower()
+        if inner_status in ("error", "failed") or (cur.get("error") and "result" not in cur):
+            err = cur.get("error") or cur.get("message") or inner_status or "service_error"
+            if isinstance(err, dict):
+                code = str(err.get("code") or err.get("error") or "service_error")
+                msg = str(err.get("message") or err.get("detail") or code)
+            else:
+                code = str(err)
+                msg = str(err)
+            raise WorldOperationError(operation, code, msg, raw=raw)
+        if isinstance(cur.get("result"), dict):
+            cur = cur["result"]
+            if cur.get("ok") is False and cur.get("error"):
+                err = cur["error"]
+                code = str(err.get("code") if isinstance(err, dict) else err)
+                msg = str(err.get("message") if isinstance(err, dict) else err)
+                raise WorldOperationError(operation, code, msg, raw=raw)
+
+    return cur
 
 
 def _is_transient_error(exc: Exception) -> bool:
@@ -508,14 +530,22 @@ class WorldAdapter:
             [(("email", "customer_email", "customer", "customer_id", "query"), customer_email)],
         )
         data = await self._call_with_retry(mapped, args)
+        items: list[Any] = []
         if isinstance(data, list):
-            return [o for o in data if isinstance(o, dict)]
-        if isinstance(data, dict):
-            for key in ("orders", "items", "results"):
+            items = data
+        elif isinstance(data, dict):
+            for key in ("orders", "order_ids", "ids", "items", "results"):
                 val = data.get(key)
                 if isinstance(val, list):
-                    return [o for o in val if isinstance(o, dict)]
-        return []
+                    items = val
+                    break
+        results: list[dict[str, Any]] = []
+        for entry in items:
+            if isinstance(entry, dict):
+                results.append(entry)
+            elif isinstance(entry, str) and entry.strip():
+                results.append({"order_id": entry.strip()})
+        return results
 
     async def refund(
         self,
@@ -686,7 +716,9 @@ class WorldAdapter:
         if not self.has_op("policy_read"):
             return None
         mapped = self._require_tool("policy_read")
-        args = self._build_args(mapped, [(("id", "doc_id", "name", "slug", "path"), doc_id)])
+        args = self._build_args(
+            mapped, [(("page_id", "id", "doc_id", "name", "slug", "path"), doc_id)]
+        )
         return await self._call_with_retry(mapped, args)
 
 

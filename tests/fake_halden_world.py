@@ -279,8 +279,8 @@ HALDEN_APP_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": "Read a policy document.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string"}},
-            "required": ["id"],
+            "properties": {"page_id": {"type": "string"}},
+            "required": ["page_id"],
             "additionalProperties": False,
         },
     },
@@ -296,10 +296,12 @@ class FakeHaldenWorld:
         omitted_tools: set[str] | None = None,
         rename_payments_get: bool = False,
         helpdesk_503_failures: int = 0,
+        wrap_inner_result: bool = False,
     ) -> None:
         self.omitted_tools = omitted_tools or set()
         self.rename_payments_get = rename_payments_get
         self.helpdesk_503_remaining = helpdesk_503_failures
+        self.wrap_inner_result = wrap_inner_result
 
         self.factory_token = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiZmFjdG9yeSJ9.haldenfact0ry"
         self.app_token = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXBwIn0.haldenapp0000"
@@ -402,6 +404,8 @@ class FakeHaldenWorld:
         return auth == f"Bearer {self.factory_token}"
 
     def _ok(self, data: Any) -> dict[str, Any]:
+        if self.wrap_inner_result:
+            return {"ok": True, "data": {"status": "ok", "result": data}, "error": None, "grade": None}
         return {"ok": True, "data": data, "error": None, "grade": None}
 
     def _err(self, code: str, message: str = "") -> dict[str, Any]:
@@ -467,12 +471,41 @@ class FakeHaldenWorld:
         if name == "view":
             return self._ok(
                 {
-                    "brief": "Halden Trail outdoor gear returns desk",
-                    "phase": "order",
-                    "people": [
-                        {"id": "rosa", "display_name": "Rosa", "role": "Support Lead"},
-                        {"id": "tomas", "display_name": "Tomás", "role": "Operations Manager"},
-                    ],
+                    "view": {
+                        "scenario": {"id": "halden-trail", "title": "Halden Trail returns desk"},
+                        "personas": [
+                            {
+                                "id": "rosa",
+                                "display_name": "Rosa Mendes · Head of customer operations",
+                                "role": "head-of-customer-operations",
+                                "suggested_questions": [
+                                    "How do you measure success?",
+                                    "Which tickets should come to your team?",
+                                ],
+                            },
+                            {
+                                "id": "tomas",
+                                "display_name": "Tomás Reyes · Finance lead",
+                                "role": "finance-lead",
+                                "suggested_questions": ["Which refunds need your approval?"],
+                            },
+                            {
+                                "id": "ivy",
+                                "display_name": "Ivy Chen · Support team lead",
+                                "role": "support-team-lead",
+                                "suggested_questions": [
+                                    "How do we handle late returns?",
+                                    "How should replies read?",
+                                ],
+                            },
+                            {
+                                "id": "sam",
+                                "display_name": "Sam Okoro · IT",
+                                "role": "it-engineer",
+                                "suggested_questions": ["What errors should we expect?"],
+                            },
+                        ],
+                    },
                     "practice_tickets": list(self.practice_tickets.keys()),
                 }
             )
@@ -507,9 +540,21 @@ class FakeHaldenWorld:
                 }
             )
         if name == "policy_list":
-            return self._ok(["returns-v1"])
+            return self._ok(
+                {"pages": [{"id": "returns", "title": "Returns policy (version 1)", "updated": "2026-11-01"}]}
+            )
         if name == "policy_read":
-            return self._ok({"id": args["id"], "text": "Halden Trail Returns Policy v1 (R1-R12)."})
+            pid = args.get("page_id") or args.get("id") or "returns"
+            return self._ok(
+                {
+                    "id": pid,
+                    "text": (
+                        "Returns Policy v1: R1 30 days full refund; R2 31-60 days store credit; "
+                        "R3 defects 1 year; R5 $8 label fee; R7 15% incomplete deduction; "
+                        "R10 $250 approval limit; R11 >3 returns in 90 days escalates."
+                    ),
+                }
+            )
 
         # Idempotent writes
         idem_key = args.get("idempotency_key")
@@ -572,24 +617,41 @@ class FakeHaldenWorld:
             oid = args["order_id"]
             if oid not in orders:
                 return self._err("not_found", f"Order {oid} not found")
-            return self._ok(copy.deepcopy(orders[oid]))
+            order_obj = copy.deepcopy(orders[oid])
+            if "order" in order_obj:
+                return self._ok(order_obj)
+            return self._ok({"order": order_obj})
 
         if name == "payments_find_orders":
-            email = str(args.get("email") or "").lower()
-            found = [copy.deepcopy(o) for o in orders.values() if str(o.get("customer", "")).lower() == email]
+            q = str(args.get("query") or args.get("email") or "").lower()
+            found = [
+                copy.deepcopy(o)
+                for o in orders.values()
+                if str(o.get("email", "")).lower() == q or str(o.get("customer", "")).lower() == q
+            ]
             return self._ok({"orders": found})
 
         if name == "payments_refund":
             oid = args["order_id"]
+            lid = args.get("line_id")
             amt = int(args["amount"])
             order = orders.get(oid)
             if order is None:
                 return self._err("not_found")
-            rem = int(order.get("remaining_cents", order.get("paid_cents", 0) + order.get("shipping_cents", 0)))
-            if amt > rem:
-                return self._err("exceeds_remaining", f"Refund {amt} exceeds remaining {rem}")
-            order["refunded_cents"] = int(order.get("refunded_cents", 0)) + amt
-            order["remaining_cents"] = max(0, rem - amt)
+            raw_lines = order.get("lines")
+            if isinstance(raw_lines, dict) and lid in raw_lines:
+                line_obj = raw_lines[lid]
+                rem = int(line_obj.get("remaining", line_obj.get("paid", 0)))
+                if amt > rem:
+                    return self._err("exceeds_remaining", f"Refund {amt} exceeds line {lid} remaining {rem}")
+                line_obj["refunded"] = int(line_obj.get("refunded", 0)) + amt
+                line_obj["remaining"] = max(0, rem - amt)
+            else:
+                rem = int(order.get("remaining_cents", order.get("paid_cents", 0) + order.get("shipping_cents", 0)))
+                if amt > rem:
+                    return self._err("exceeds_remaining", f"Refund {amt} exceeds remaining {rem}")
+                order["refunded_cents"] = int(order.get("refunded_cents", 0)) + amt
+                order["remaining_cents"] = max(0, rem - amt)
             rec = dict(args)
             if not is_factory:
                 self.refunds.append(rec)
@@ -613,8 +675,11 @@ class FakeHaldenWorld:
             order = orders.get(oid)
             if order is None:
                 return self._err("not_found")
-            lines = order.get("lines") or []
-            target = next((ln for ln in lines if ln.get("line_id") == lid), lines[0] if lines else None)
+            raw_lines = order.get("lines") or []
+            if isinstance(raw_lines, dict):
+                target = raw_lines.get(lid) if lid in raw_lines else next(iter(raw_lines.values()), None)
+            else:
+                target = next((ln for ln in raw_lines if ln.get("line_id") == lid), raw_lines[0] if raw_lines else None)
             if target is not None and not target.get("in_stock", True):
                 return self._err("out_of_stock", "Replacement item is out of stock")
             rec = dict(args)

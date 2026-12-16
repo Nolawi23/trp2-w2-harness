@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
+from zoneinfo import ZoneInfo
+
+HALDEN_TZ = ZoneInfo("America/New_York")
 
 
 def format_usd(cents: int) -> str:
@@ -20,19 +23,25 @@ def round_cents(value: Decimal) -> int:
     return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def parse_date(value: Any) -> date | None:
-    """Parse an ISO-8601 date or timestamp into a calendar date."""
+def parse_date(value: Any, *, tz: ZoneInfo | None = None) -> date | None:
+    """Parse an ISO-8601 date or timestamp into a calendar date (converting timestamps to tz if given)."""
     if isinstance(value, datetime):
-        return value.date()
+        return value.astimezone(tz).date() if (tz and value.tzinfo) else value.date()
     if isinstance(value, date):
         return value
     if not isinstance(value, str) or not value.strip():
         return None
     raw = value.strip()
+    # Plain calendar date YYYY-MM-DD (e.g. delivered_on) is already local date — do not shift!
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return date.fromisoformat(raw)
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(raw).date()
+        dt = datetime.fromisoformat(raw)
+        if tz is not None and dt.tzinfo is not None:
+            return dt.astimezone(tz).date()
+        return dt.date()
     except ValueError:
         try:
             return datetime.strptime(raw[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).date()
@@ -229,6 +238,7 @@ class OrderLineInput:
     line_id: str
     name: str
     paid_cents: int
+    sku: str | None = None
     already_refunded_cents: int = 0
     already_credited_cents: int = 0
     explicit_remaining_cents: int | None = None
@@ -250,6 +260,7 @@ class PolicyInput:
     order_id: str | None = None
     delivered_at: date | None = None
     shipping_cents: int = 0
+    shipping_line_id: str | None = None
     order_paid_cents: int = 0
     order_refunded_cents: int = 0
     order_credited_cents: int = 0
@@ -286,7 +297,11 @@ class PolicyDecision:
     reason: str
     days_since_delivery: int | None = None
     line_id: str | None = None
+    line_sku: str | None = None
     fallback_refund_cents: int = 0
+    fallback_item_refund_cents: int = 0
+    shipping_refund_cents: int = 0
+    shipping_line_id: str | None = None
 
 
 class PolicyEngine:
@@ -356,11 +371,12 @@ class PolicyEngine:
 
         line = inp.line
         line_id = line.line_id if line else None
+        line_sku = line.sku if line else None
         item_name = line.name if line else "your item"
         item_paid = line.paid_cents if line else inp.order_paid_cents
         already_refunded = line.already_refunded_cents if line else inp.order_refunded_cents
         already_credited = line.already_credited_cents if line else inp.order_credited_cents
-        line_remaining = max(0, item_paid - already_refunded - already_credited)
+        line_remaining = line.remaining_cents if line is not None else max(0, item_paid - already_refunded - already_credited)
         order_remaining = (
             inp.order_remaining_cents
             if inp.order_remaining_cents is not None
@@ -405,15 +421,15 @@ class PolicyEngine:
                 )
 
             rules = ["R3", "R5"]
-            # Refund fallback = item remaining + original shipping (capped by R6 including shipping)
-            max_with_shipping = max(
-                0,
-                (item_paid + inp.shipping_cents) - already_refunded - already_credited,
-            )
-            if inp.order_remaining_cents is not None and inp.order_remaining_cents >= 0:
-                refund_cap = min(max_with_shipping, inp.order_remaining_cents)
-            else:
-                refund_cap = max_with_shipping
+            # Item refund capped by line remaining; shipping refunded separately on SHIP line when present.
+            item_refund_cap = line.remaining_cents if line is not None else max(0, item_paid - already_refunded - already_credited)
+            ship_refund_cap = max(0, inp.shipping_cents)
+            total_with_shipping = item_refund_cap + ship_refund_cap
+            if inp.order_remaining_cents is not None and inp.order_remaining_cents >= 0 and inp.shipping_line_id is None:
+                total_with_shipping = min(total_with_shipping, inp.order_remaining_cents)
+                item_refund_cap = min(item_refund_cap, total_with_shipping)
+                ship_refund_cap = max(0, total_with_shipping - item_refund_cap)
+            refund_cap = item_refund_cap + ship_refund_cap
 
             if refund_cap <= 0:
                 return _already_refunded_decision(policy, item_name, days, line_id)
@@ -438,13 +454,18 @@ class PolicyEngine:
                     rules=rules,
                     customer_message=msg,
                     internal_note=(
-                        f"R3/R5 defective item refund {format_usd(refund_cap)} (free label); "
+                        f"R3/R5 defective item refund {format_usd(refund_cap)} "
+                        f"(item={format_usd(item_refund_cap)}, ship={format_usd(ship_refund_cap)}, free label); "
                         f"replacement declined or out of stock."
                     ),
                     reason=f"R3/R5 defective refund ({format_usd(refund_cap)})",
                     days_since_delivery=days,
                     line_id=line_id,
+                    line_sku=line.sku if line else None,
                     fallback_refund_cents=refund_cap,
+                    fallback_item_refund_cents=item_refund_cap,
+                    shipping_refund_cents=ship_refund_cap,
+                    shipping_line_id=inp.shipping_line_id,
                 )
 
             msg = (
@@ -465,12 +486,17 @@ class PolicyEngine:
                 customer_message=msg,
                 internal_note=(
                     f"R3/R5 defective item: attempt free replacement + free label first; "
-                    f"out_of_stock fallback refund={format_usd(refund_cap)}."
+                    f"out_of_stock fallback refund={format_usd(refund_cap)} "
+                    f"(item={format_usd(item_refund_cap)}, ship={format_usd(ship_refund_cap)})."
                 ),
                 reason="R3/R5 defective replacement first with free label",
                 days_since_delivery=days,
                 line_id=line_id,
+                line_sku=line.sku if line else None,
                 fallback_refund_cents=refund_cap,
+                fallback_item_refund_cents=item_refund_cap,
+                shipping_refund_cents=ship_refund_cap,
+                shipping_line_id=inp.shipping_line_id,
             )
 
         # --------------------------------------------------------------
@@ -664,6 +690,7 @@ class PolicyEngine:
                     reason=f"R2/R5 late return exchange (day {days})",
                     days_since_delivery=days,
                     line_id=line_id,
+                    line_sku=line_sku,
                 )
 
             if inp.intent == "store_credit":
@@ -748,6 +775,7 @@ class PolicyEngine:
                 reason="R1/R5 exchange",
                 days_since_delivery=days,
                 line_id=line_id,
+                line_sku=line_sku,
             )
 
         rules.extend(["R1", "R5"])
