@@ -453,7 +453,7 @@ async def test_hold_gate_waits_for_flag_and_restart_resumes_incomplete_order(tmp
             world_transport=world.transport(),
         )
         fd2.order_runner = worker2
-        worker2.hold_flag_path("ord-hold-1").write_text("go\n", encoding="utf-8")
+        worker2.hold_flag_path("ord-hold-1", "run-hold-1").write_text("go\n", encoding="utf-8")
 
         resumed = await worker2.resume_pending_orders()
         assert resumed == ["ord-hold-1"]
@@ -557,7 +557,7 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
             cfg, store, fd1, run_discovery_questions=False, hold_poll_interval_s=0.01, world_transport=w1.transport()
         )
         fd1.order_runner = wk1
-        wk1.hold_flag_path("halden-order-1").write_text("", encoding="utf-8")
+        wk1.hold_flag_path("halden-order-1", "run-halden-1111").write_text("", encoding="utf-8")
         sub1 = await fd1.submit_order(
             {
                 "order_id": "halden-order-1",
@@ -611,7 +611,7 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
             cfg, store, fd2, run_discovery_questions=False, hold_poll_interval_s=0.01, world_transport=w2.transport()
         )
         fd2.order_runner = wk2
-        wk2.hold_flag_path("halden-order-1").write_text('{"r6_cap_after_label": false}\n', encoding="utf-8")
+        wk2.hold_flag_path("halden-order-1", "run-halden-2222").write_text('{"r6_cap_after_label": false}\n', encoding="utf-8")
         sub2 = await fd2.submit_order(
             {
                 "order_id": "halden-order-1",
@@ -672,4 +672,81 @@ async def test_two_halden_runs_with_same_order_ticket_request_and_approval_ids_e
         }
         await wk2.aclose()
     finally:
+        store.close()
+
+
+async def test_hold_gate_flag_is_run_scoped_and_deleted_after_use(tmp_path: Path) -> None:
+    """Two runs with the same order_id: a flag for run A must NOT release run B's hold gate,
+    and each flag is deleted after use."""
+    w_b = FakeHaldenWorld(wrap_inner_result=True)
+    cfg = HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path, hold_before_complete=True)
+    store = StateStore(
+        db_path=cfg.db_path,  # type: ignore[arg-type]
+        deliveries_dir=cfg.deliveries_dir,  # type: ignore[arg-type]
+        ledger_dir=cfg.ledger_dir,  # type: ignore[arg-type]
+        logs_dir=cfg.logs_dir,  # type: ignore[arg-type]
+        conversations_dir=cfg.conversations_dir,
+    )
+    fd = FrontDoor(cfg, store)
+    worker = HaldenOrderWorker(
+        cfg,
+        store,
+        fd,
+        run_discovery_questions=False,
+        hold_poll_interval_s=0.01,
+        world_transport=w_b.transport(),
+    )
+    fd.order_runner = worker
+
+    try:
+        flag_a = worker.hold_flag_path("halden-order-1", "run-A-1111")
+        flag_b = worker.hold_flag_path("halden-order-1", "run-B-2222")
+        assert flag_a != flag_b
+        assert flag_a.name == "go-run-A-1111-halden-order-1.flag"
+        assert flag_b.name == "go-run-B-2222-halden-order-1.flag"
+
+        # Pre-create Run A's go flag BEFORE starting Run B with the SAME order_id!
+        flag_a.parent.mkdir(parents=True, exist_ok=True)
+        flag_a.write_text("", encoding="utf-8")
+
+        await fd.submit_order(
+            {
+                "order_id": "halden-order-1",
+                "run_id": "run-B-2222",
+                "kind": "new_product",
+                "client_name": "Halden Trail",
+                "request_text": "Build returns desk.",
+                "virtual_now": "2026-12-14T00:00:00Z",
+                "world": {
+                    "mcp_url": "https://simhours.10academy.org/api/mcp",
+                    "factory_token": w_b.factory_token,
+                    "app_token": w_b.app_token,
+                },
+            }
+        )
+
+        # Wait for Run B to reach hold_gate_waiting, then verify Run A's flag does NOT release it!
+        for _ in range(50):
+            st = await fd.order_status({"order_id": "halden-order-1", "run_id": "run-B-2222"})
+            if st.get("stage") == "hold_gate_waiting":
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+
+        st_b = await fd.order_status({"order_id": "halden-order-1", "run_id": "run-B-2222"})
+        assert st_b["stage"] == "hold_gate_waiting"
+        assert len(w_b.build_completes) == 0
+        assert flag_a.exists()  # Run A's flag was untouched by Run B!
+
+        # Now create Run B's flag -> releases Run B and deletes Run B's flag after use!
+        flag_b.write_text("", encoding="utf-8")
+        await fd.drain_background_tasks()
+
+        st_b_after = await fd.order_status({"order_id": "halden-order-1", "run_id": "run-B-2222"})
+        assert st_b_after["state"] == "live"
+        assert len(w_b.build_completes) == 1
+        assert not flag_b.exists()  # Deleted after use!
+        assert flag_a.exists()  # Run A's flag still untouched
+    finally:
+        await worker.aclose()
         store.close()

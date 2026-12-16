@@ -1265,15 +1265,19 @@ class HaldenOrderWorker:
             await client.aclose()
         self._live_world_clients.clear()
 
-    def _pending_order_path(self, order_id: str, run_id: str = "") -> Path:
+    @staticmethod
+    def _scoped_order_suffix(order_id: str, run_id: str = "") -> str:
         safe_order = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:60] or "order"
-        safe_run = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id)[:24]
-        suffix = f"{safe_run}-{safe_order}" if safe_run else safe_order
+        safe_run = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id)[:40]
+        return f"{safe_run}-{safe_order}" if safe_run else safe_order
+
+    def _pending_order_path(self, order_id: str, run_id: str = "") -> Path:
+        suffix = self._scoped_order_suffix(order_id, run_id)
         return self.store.db_path.parent / f"pending-order-{suffix}.json"
 
-    def hold_flag_path(self, order_id: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", order_id)[:80] or "order"
-        return self.store.db_path.parent / f"go-{safe}.flag"
+    def hold_flag_path(self, order_id: str, run_id: str = "") -> Path:
+        suffix = self._scoped_order_suffix(order_id, run_id)
+        return self.store.db_path.parent / f"go-{suffix}.flag"
 
     def _save_pending_order_state(self, payload: dict[str, Any]) -> None:
         path = self._pending_order_path(str(payload["order_id"]), str(payload.get("run_id") or ""))
@@ -1678,7 +1682,7 @@ class HaldenOrderWorker:
         mold_md: str,
         mold_path: Path,
     ) -> dict[str, Any]:
-        flag_path = self.hold_flag_path(order_id)
+        flag_path = self.hold_flag_path(order_id, run_id)
         remaining_str = _format_remaining_ttl(world_expires_at)
         self.store.update_order_status(
             order_id,
