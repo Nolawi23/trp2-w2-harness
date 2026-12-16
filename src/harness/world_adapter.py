@@ -121,47 +121,61 @@ class MappedTool:
 ToolCaller = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
+def _raise_if_error_dict(operation: str, obj: dict[str, Any], raw: Any) -> None:
+    """Raise WorldOperationError if a dict carries an explicit service/domain error."""
+    status = str(obj.get("status") or "").lower()
+    if obj.get("ok") is False or status in ("error", "failed"):
+        err = obj.get("error") or obj.get("code") or obj.get("message") or status or "service_error"
+        if isinstance(err, dict):
+            code = str(err.get("code") or err.get("error") or obj.get("code") or "service_error")
+            msg = str(err.get("message") or err.get("detail") or obj.get("message") or code)
+        else:
+            code = str(obj.get("code") or err)
+            msg = str(obj.get("message") or err)
+        raise WorldOperationError(operation, code, msg, raw=raw)
+    if obj.get("error") is not None and obj.get("error") not in (False, "", {}):
+        err = obj["error"]
+        if isinstance(err, dict):
+            code = str(err.get("code") or err.get("error") or "service_error")
+            msg = str(err.get("message") or err.get("detail") or code)
+        else:
+            code = str(err)
+            msg = str(obj.get("message") or err)
+        raise WorldOperationError(operation, code, msg, raw=raw)
+
+
 def unwrap_world_response(operation: str, raw: Any) -> Any:
-    """Unwrap Sim Hours {ok, data, error, grade} AND inner service {status, result} envelopes cleanly."""
+    """Unwrap Sim Hours {ok, data, error, grade} AND inner service {status, response|result} envelopes."""
     if not isinstance(raw, dict):
         return raw
 
     cur: Any = raw
     if "ok" in cur:
         if cur.get("ok") is False:
-            err = cur.get("error")
-            if isinstance(err, dict):
-                code = str(err.get("code") or err.get("error") or "world_error")
-                msg = str(err.get("message") or err.get("detail") or code)
-            elif isinstance(err, str) and err.strip():
-                code = err.strip()
-                msg = err.strip()
-            else:
-                code = "world_error"
-                msg = str(err or "World tool returned ok=false")
-            raise WorldOperationError(operation, code, msg, raw=raw)
+            _raise_if_error_dict(operation, cur, raw)
         if "data" in cur and cur["data"] is not None:
             cur = cur["data"]
 
-    # Unwrap inner Sim Hours service-call wrapper: {"status": "ok", "result": {...}, ...}
+    # Unwrap inner Sim Hours service-call wrapper:
+    # Live Sim Hours returns {"status": "ok", "replayed": false, "response": {...}, "tool": "..."}
+    # (and some endpoints/fixtures use {"status": "ok", "result": {...}}).
     if isinstance(cur, dict):
+        inner_payload = (
+            cur.get("response")
+            if isinstance(cur.get("response"), dict)
+            else cur.get("result")
+            if isinstance(cur.get("result"), dict)
+            else None
+        )
         inner_status = str(cur.get("status") or "").lower()
-        if inner_status in ("error", "failed") or (cur.get("error") and "result" not in cur):
-            err = cur.get("error") or cur.get("message") or inner_status or "service_error"
-            if isinstance(err, dict):
-                code = str(err.get("code") or err.get("error") or "service_error")
-                msg = str(err.get("message") or err.get("detail") or code)
-            else:
-                code = str(err)
-                msg = str(err)
-            raise WorldOperationError(operation, code, msg, raw=raw)
-        if isinstance(cur.get("result"), dict):
-            cur = cur["result"]
-            if cur.get("ok") is False and cur.get("error"):
-                err = cur["error"]
-                code = str(err.get("code") if isinstance(err, dict) else err)
-                msg = str(err.get("message") if isinstance(err, dict) else err)
-                raise WorldOperationError(operation, code, msg, raw=raw)
+        if inner_status in ("error", "failed") or (cur.get("error") and inner_payload is None):
+            # If error details live inside response/result alongside status=error, extract them cleanly.
+            if inner_payload is not None and (inner_payload.get("error") or inner_payload.get("code")):
+                _raise_if_error_dict(operation, {"status": "error", **inner_payload}, raw)
+            _raise_if_error_dict(operation, cur, raw)
+        if inner_payload is not None:
+            cur = inner_payload
+            _raise_if_error_dict(operation, cur, raw)
 
     return cur
 

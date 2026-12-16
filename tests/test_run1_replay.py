@@ -750,3 +750,35 @@ async def test_hold_gate_flag_is_run_scoped_and_deleted_after_use(tmp_path: Path
     finally:
         await worker.aclose()
         store.close()
+
+
+def test_unwrap_world_response_handles_live_response_and_result_envelopes() -> None:
+    """Live Sim Hours returns data.response (not data.result); unwrapper MUST handle both cleanly."""
+    from harness.world_adapter import WorldOperationError, unwrap_world_response
+    import pytest
+
+    live_shape = {
+        "ok": True,
+        "data": {
+            "status": "ok",
+            "replayed": False,
+            "response": {"pages": [{"id": "returns", "title": "Returns policy (version 1)"}]},
+            "tool": "policy_list",
+        },
+        "error": None,
+        "grade": None,
+    }
+    assert unwrap_world_response("policy_list", live_shape) == {
+        "pages": [{"id": "returns", "title": "Returns policy (version 1)"}]
+    }
+
+    result_shape = {"ok": True, "data": {"status": "ok", "result": {"count": 4}}}
+    assert unwrap_world_response("customer_returns", result_shape) == {"count": 4}
+
+    inner_err = {
+        "ok": True,
+        "data": {"status": "error", "response": {"error": "out_of_stock", "message": "No stock"}},
+    }
+    with pytest.raises(WorldOperationError) as exc_info:
+        unwrap_world_response("replacement", inner_err)
+    assert exc_info.value.code == "out_of_stock"

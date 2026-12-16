@@ -405,7 +405,14 @@ class FakeHaldenWorld:
 
     def _ok(self, data: Any) -> dict[str, Any]:
         if self.wrap_inner_result:
-            return {"ok": True, "data": {"status": "ok", "result": data}, "error": None, "grade": None}
+            # Matches exact live Sim Hours service-call envelope:
+            # {"ok": true, "data": {"status": "ok", "replayed": false, "response": {...}}}
+            return {
+                "ok": True,
+                "data": {"status": "ok", "replayed": False, "response": data},
+                "error": None,
+                "grade": None,
+            }
         return {"ok": True, "data": data, "error": None, "grade": None}
 
     def _err(self, code: str, message: str = "") -> dict[str, Any]:

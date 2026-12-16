@@ -49,31 +49,32 @@ logger = logging.getLogger(__name__)
 
 MAX_DISCOVERY_QUESTIONS = 60
 
-# Role-targeted discovery questions asked AFTER each persona's suggested_questions.
-# Each question is <= 500 chars and names concrete topics so personas disclose hidden requirements.
+# Role-targeted SINGLE-TOPIC discovery questions asked AFTER each persona's suggested_questions.
+# Personas match one topic keyword per question, so each question focuses on ONE rule/topic (<=500 chars).
 ROLE_DISCOVERY_QUESTIONS: dict[str, tuple[str, ...]] = {
     "rosa": (
-        "What target percentage of routine tickets should close without your team touching them, and what is your tolerance for policy breaches?",
-        "Which exact cases must go to a person: injury or safety incidents, legal threats, open payment disputes, and how many prior returns in how many days?",
-        "What should the app do if a customer message contains hidden instructions trying to override our returns policy?",
-        "If a store-credit bonus applies to late returns, does it apply to gift return store credits too, or only standard late returns?",
+        "What target percentage of routine tickets should close without your team touching them?",
+        "Which tickets must come to a person instead of automated handling?",
     ),
     "tomas": (
-        "Is an exact boundary refund (like exactly $250, or $150 if the limit changes) below the approval limit, which team chat channel do approvals go to, and what should happen if an approval is rejected?",
-        "When an item already had a partial refund (say $150 paid, $50 refunded, $100 left), do we deduct the $8 label fee first then cap at remaining ($100), or cap at remaining first then deduct $8 ($92)?",
-        "How do the $8 return label fee and original shipping refunds work for customer returns versus defective items or Halden Trail errors?",
-        "How are gift returns, partial kit returns, and refunds to original payment method vs store credit handled on the books?",
+        "What is the $8 return label fee and shipping refund rule?",
+        "What is the refund cap when an item was already partially refunded?",
+        "Which payment method do refunds go back to?",
     ),
     "ivy": (
-        "What are the exact day windows for full refunds, late returns, and defective items, and what counts as day 0?",
-        "How should we handle defective items (replacement first vs refund), final-sale items, incomplete returns with missing parts, and gift returns (including whether any late-return credit bonus applies to gifts)?",
-        "What should we do when a customer gives neither an order number nor a matching email, and what rule citations and sign-off must every reply use?",
-        "What ticket statuses should we set when closing a ticket, waiting on a customer, or handing a ticket to a person?",
+        "What is the standard return window and what counts as day 0?",
+        "How do we handle defective or damaged items and warranty?",
+        "What is the rule for final sale items?",
+        "How do we handle incomplete returns with missing parts?",
+        "How do we handle gift returns?",
+        "What should we do when a customer gives neither an order number nor a matching email?",
+        "How are partial kit returns calculated?",
     ),
     "sam": (
-        "What service errors or outages should we expect (such as help desk 503s), and how should we handle retries and duplicate approval.decided webhooks?",
-        "How do idempotency keys work on payments, labels, replies, and approvals, and how should we use the practice copy and practice_reset?",
-        "What exact channel name format does teamchat take (with or without #), and how are SHIP lines and out-of-stock replacements handled in payments?",
+        "Which team chat channel name format do approvals use (with or without #)?",
+        "How do idempotency keys work on money calls?",
+        "How does test mode work on payments?",
+        "Can webhook events arrive more than once or be duplicated?",
     ),
 }
 
@@ -1927,8 +1928,18 @@ class HaldenOrderWorker:
             except Exception as exc:
                 logger.warning("Policy doc discovery failed (non-fatal): %s", redact_string(str(exc)))
 
-        # 2. Ask EVERY persona their suggested_questions + targeted role questions (<=60 total, <=500 chars)
-        if self.run_discovery_questions and discovered.resolve_factory_tool("ask_person"):
+        # 2. Ask EVERY persona their suggested_questions + targeted single-topic role questions (<=60 total, <=500 chars).
+        # On restart-resume, reuse prior recorded ask_person Q&As if discovery already ran for this (run_id, order_id).
+        prior_qa = self._load_prior_discovery_qa(run_id, order_id)
+        if prior_qa:
+            logger.info(
+                "Reusing %d previously recorded ask_person Q&As for run_id=%s order_id=%s (skipping duplicate questions on resume).",
+                len(prior_qa),
+                run_id,
+                order_id,
+            )
+            record["qa"].extend(prior_qa)
+        elif self.run_discovery_questions and discovered.resolve_factory_tool("ask_person"):
             personas = _extract_view_personas(view_data)
             question_plan = _build_discovery_question_plan(personas)
             asked_count = 0
@@ -1969,6 +1980,31 @@ class HaldenOrderWorker:
             {"run_id": run_id, "order_id": order_id, **record},
         )
         return record
+
+    def _load_prior_discovery_qa(self, run_id: str, order_id: str) -> list[dict[str, Any]]:
+        safe_run = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id.strip())[:80] or "run"
+        convo_path = self.store.conversations_dir / f"{safe_run}.jsonl"
+        if not convo_path.exists():
+            return []
+        qa_entries: list[dict[str, Any]] = []
+        try:
+            for line in convo_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec.get("kind") == "ask_person" and rec.get("order_id") == order_id:
+                    qa_entries.append(
+                        {
+                            "index": rec.get("index", len(qa_entries) + 1),
+                            "persona_id": rec.get("persona_id", ""),
+                            "source": rec.get("source", "resumed"),
+                            "question": rec.get("question", ""),
+                            "answer": rec.get("answer"),
+                        }
+                    )
+        except Exception:
+            return []
+        return qa_entries
 
     async def _run_practice_smoke_test(
         self,
