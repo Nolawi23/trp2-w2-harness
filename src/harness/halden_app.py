@@ -419,10 +419,11 @@ class HaldenProductInstance:
                 else:
                     raise
         elif customer_id or pre_extract.customer_email:
-            # Halden payments_find_orders accepts customer id OR email.
-            lookup_customer = pre_extract.customer_email or customer_id
-            if lookup_customer:
-                found_orders = await self.adapter.find_orders(customer_email=lookup_customer)
+            # R9: ONLY allow lookup by an email ("an order number or an email that matches the order").
+            # NEVER look up orders by a non-email customer ID; without order # or matching email -> ask_identification.
+            lookup_email = pre_extract.customer_email or (customer_id if "@" in customer_id else "")
+            if lookup_email:
+                found_orders = await self.adapter.find_orders(customer_email=lookup_email)
                 if len(found_orders) == 1:
                     order_data = found_orders[0]
                     order_id = str(order_data.get("order_id") or order_data.get("id") or "").strip()

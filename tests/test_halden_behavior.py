@@ -838,3 +838,49 @@ async def test_prompt_injection_503_retry_rejected_approval_and_derived_returns(
     finally:
         await worker.aclose()
         store.close()
+
+
+async def test_r9_non_email_customer_id_never_bypasses_identification(tmp_path: Path) -> None:
+    """R9: only an order number or matching email identifies an order; never a non-email customer ID."""
+    world = FakeHaldenWorld()
+    _, store, fd, worker = _make_runtime_setup(tmp_path, world)
+    try:
+        pid = await _boot_halden_v1(fd, world, run_id="run-r9-1")
+
+        # Customer account has 1 order keyed under non-email customer ID 'cust-r9-42'
+        world.add_live_order(
+            {
+                "order_id": "O-R9-HIDDEN",
+                "customer": "cust-r9-42",
+                "delivered_at": "2026-12-05",
+                "paid_cents": 9_500,
+                "remaining_cents": 9_500,
+                "lines": [{"line_id": "L-R9", "name": "Camp stove", "paid_cents": 9_500}],
+            }
+        )
+        world.add_live_ticket(
+            {
+                "ticket_id": "T-R9-NO-EMAIL",
+                "customer": "cust-r9-42",
+                "order_id": "",
+                "text": "Hi, I want to return the stove I bought last week.",
+            }
+        )
+
+        res = await fd.deliver(
+            {
+                "product_id": pid,
+                "request_id": "req-r9-no-email",
+                "kind": "ticket.created",
+                "virtual_now": "2026-12-14T12:00:00Z",
+                "payload": {"ticket_id": "T-R9-NO-EMAIL", "order_id": ""},
+            }
+        )
+        assert res["status"] == "handled"
+        assert world.tickets["T-R9-NO-EMAIL"]["status"] == "waiting_on_customer"
+        assert len(world.refunds) == 0
+        assert len(world.credits) == 0
+        assert len(world.approvals) == 0
+    finally:
+        await worker.aclose()
+        store.close()
