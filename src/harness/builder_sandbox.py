@@ -385,7 +385,29 @@ class DeterministicScaffolder:
         tests_dir.mkdir(parents=True, exist_ok=True)
         if not (app_dir / "handler.py").exists():
             (app_dir / "handler.py").write_text(
-                '"""Generated domain handler implementing handle_deliver and handle_webhook."""\n'
+                '"""Generated domain handler implementing handle_deliver and handle_webhook.\n\n'
+                "EXACT RUNTIME CONTRACT (do NOT guess field names!):\n"
+                "  handle_deliver(event, ctx) receives:\n"
+                "    event = {\n"
+                '      "product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str,\n'
+                '      "policy_version": str, "payload": dict  # e.g. payload["ticket_id"], payload["order_id"]\n'
+                "    }\n"
+                "  handle_webhook(event, ctx) receives:\n"
+                '    event = {"outbox_id": int, "webhook_id": str, "event_type": str, "payload": {"type": str, "data": dict}}\n'
+                "  ProductContext (ctx):\n"
+                "    ctx.product_id, ctx.run_id, ctx.version, ctx.mold (dict)\n"
+                "    await ctx.world.call_tool(tool_name, args_dict)  # ASYNC\n"
+                "    ctx.make_idempotency_key(operation, entity_id, sub_id=None)  # SYNC (version-free!)\n"
+                "    ctx.strip_prompt_injection(raw_text) -> (clean_text, detected, note)  # SYNC\n"
+                "    ctx.state.* methods are ALL SYNCHRONOUS (never await!):\n"
+                "      ctx.state.get_entity_decision(entity_id) -> dict | None\n"
+                "      ctx.state.save_entity_decision(entity_id=..., policy_version=..., action=..., amount_cents=..., target_status=..., deliver_status=..., summary=..., rules=[...])\n"
+                "      ctx.state.save_approval_intent(intent_key=..., ticket_id=..., order_id=..., line_id=..., policy_version=..., action=..., amount_cents=..., reason=..., rules=[...])\n"
+                "      ctx.state.bind_approval_id(intent_key=..., approval_id=...)\n"
+                "      ctx.state.get_pending_approval(approval_id) -> dict | None\n"
+                "      ctx.state.find_pending_approval_by_subject(subject) -> dict | None\n"
+                "      ctx.state.mark_approval_decided(approval_id, status)\n"
+                '"""\n'
                 "from typing import Any\n"
                 "from app.server import ProductContext\n\n"
                 "async def handle_deliver(event: dict[str, Any], ctx: ProductContext) -> dict[str, Any]:\n"
@@ -439,15 +461,17 @@ CRITICAL ENGINEERING CONTRACT:
    - `app/handler.py`: Implements `async def handle_deliver(event: dict[str, Any], ctx: ProductContext) -> dict[str, Any]` and `async def handle_webhook(event: dict[str, Any], ctx: ProductContext) -> dict[str, Any]`.
    - `tests/test_product_unit.py`: Thorough unit tests covering EVERY rule, boundary, worked example, prompt-injection case, and idempotency key (NO network calls in unit tests!).
 3. EXACT RUNTIME RULES:
-   - Always read top-level `text` from ticket responses first (`ticket_data.get("text") or (ticket_data.get("ticket") or {}).get("text")`).
+   - `handle_deliver(event, ctx)` receives `event = {"product_id": ..., "request_id": ..., "kind": ..., "virtual_now": ..., "payload": {...}}`. ALWAYS read event fields (like `ticket_id`, `order_id`) from `payload = event.get("payload") or {}` and read virtual time from `event["virtual_now"]` (there is NO `ctx.virtual_now`!).
+   - ALL `ctx.state.*` methods (`get_entity_decision`, `save_entity_decision`, `save_approval_intent`, `bind_approval_id`, `get_pending_approval`, `mark_approval_decided`) are **SYNCHRONOUS** — NEVER `await` them! ONLY `await ctx.world.call_tool(...)` is async!
+   - Always read top-level `text` from ticket responses first (`ticket_data.get("text") or (ticket_data.get("ticket") or {}).get("text")`). Read nested `ticket` metadata via `tk_meta = ticket_data.get("ticket") if isinstance(ticket_data.get("ticket"), dict) else ticket_data`.
    - Handle dict-keyed OR list-keyed order lines cleanly (e.g., `order["lines"]` may be `{"L1": {...}, "SHIP": {...}}` OR `[{...}]`).
-   - Use ONLY exact tool names and parameter schemas listed in `mold["world_tools"]["app_tools"]` via `await ctx.world.call_tool(tool_name, args)`.
+   - Use ONLY exact tool names and parameter schemas listed in `mold["world_tools"]["app_tools"]` via `await ctx.world.call_tool(tool_name, args)`. Check the exact parameter names in `mold["world_tools"]["app_tools"]` (e.g., `subject`, `amount`, `channel`, `text`, `order_id`, `line_id`, `email`) — never invent parameter names!
    - Idempotency keys MUST come from `ctx.make_idempotency_key(op, entity_id, sub_id)` — NEVER include `request_id` or `version`!
-   - BEFORE calling an approval tool, ALWAYS call `ctx.state.save_approval_intent(...)` with `policy_version=ctx.version`, then call `ctx.state.bind_approval_id(intent_key=..., approval_id=...)` with the returned `approval_id`!
-   - On `handle_deliver`, if an entity already has a saved decision in `ctx.state.get_entity_decision(entity_id)` AND it's a duplicate/consistency re-delivery of the same event, return the cached decision immediately with zero world mutations!
-   - On `handle_webhook`, handle `approval.decided` (look up pending approval by `approval_id` or `subject`; if not found return `{"ok": False, "retry": True, "reason": "unknown_approval_id"}`; if already decided return `{"ok": True, "duplicate": True}`; if approved execute the deferred action idempotently and update entity decision; if rejected follow the Mold's rejected-approval rule) and acknowledge settlement webhooks cleanly.
+   - BEFORE calling an approval tool, ALWAYS call `ctx.state.save_approval_intent(...)` with `policy_version=ctx.version`, then call `ctx.state.bind_approval_id(intent_key=..., approval_id=...)` with the returned `approval_id`, and return `{"status": "deferred", "served_by_version": ctx.version, "summary": ...}` (do NOT mark ticket `solved` or `with_person` while waiting for approval — leave it open with an internal note!).
+   - On `handle_deliver`, if an entity already has a saved decision in `ctx.state.get_entity_decision(entity_id)` AND it's a duplicate/consistency re-delivery, return `{"status": prior["deliver_status"], "served_by_version": ctx.version, "summary": prior["summary"]}` immediately with ZERO world tool calls!
+   - On `handle_webhook`, handle `approval.decided` (`data = (event.get("payload") or {}).get("data") or {}`; look up `ctx.state.get_pending_approval(approval_id)` or `find_pending_approval_by_subject(subject)`; if not found return `{"ok": False, "retry": True}`; if already decided return `{"ok": True, "duplicate": True}`; if approved execute the deferred money/label/reply/status calls idempotently and call `ctx.state.mark_approval_decided(approval_id, "approved")` and update `save_entity_decision`).
    - On `schedule.<name>` or unknown event kinds, handle gracefully without crashing (`status="handled"`).
-   - Follow the Mold's `side_effect_order`, exact reply signature, and channel name formatting (e.g., no `#` if specified).
+   - In `tests/test_product_unit.py`, include async tests calling `handle_deliver({"product_id": ..., "request_id": ..., "kind": ..., "virtual_now": ..., "payload": {...}}, fake_ctx)` and `handle_webhook(...)` end-to-end against an in-memory fake `ctx.world` to catch interface bugs BEFORE finishing!
 4. ALWAYS run `run_product_tests` and verify 100% pass before finishing. When done, reply concisely with a JSON summary: `{"done": true, "files": [...], "tests_passed": true}`."""
 
 

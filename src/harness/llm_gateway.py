@@ -20,24 +20,29 @@ from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Live-verified free-tier models (smoke-tested 17 Dec 2026 against ~/.config/trp2/keys.env)
+# Live-verified free-tier models (updated 17 Dec 2026 after Rehearsal #1 quota/latency observations):
+# - gemini-3-flash-preview & gemini-3.1-flash-lite hit Google AI Studio free daily/RPM quota (HTTP 429)
+# - gemini-3.5-flash-lite ran 22+ turns & 3 repair rounds with ZERO 429s
+# - openrouter/nvidia/nemotron-3-ultra-550b-a55b:free with reasoning.effort=minimal provides cross-provider Examiner
 DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3-flash-preview"),
     ("gemini", "gemini-3.5-flash-lite"),
+    ("gemini", "gemini-3.1-flash-lite"),
+    ("gemini", "gemini-3-flash-preview"),
     ("openrouter", "z-ai/glm-5.3:free"),
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     ("openrouter", "google/gemma-4-26b-a4b-it:free"),
     ("openrouter", "z-ai/glm-5.3:free"),
-    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     ("gemini", "gemini-3.5-flash-lite"),
 )
 
 DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3-flash-preview"),
     ("gemini", "gemini-3.5-flash-lite"),
+    ("gemini", "gemini-3.1-flash-lite"),
     ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+    ("gemini", "gemini-3-flash-preview"),
 )
 
 DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
@@ -158,6 +163,7 @@ class LLMGateway:
         self._env = env_merged
         self._transport = transport
         self._timeout = httpx.Timeout(connect=10.0, read=timeout_s, write=15.0, pool=10.0)
+        self._call_wall_timeout_s = max(timeout_s, 65.0)
         self._max_retries = max_retries
         self._provider_locks: dict[str, asyncio.Lock] = {}
         self._last_call_ts: dict[str, float] = {}
@@ -230,11 +236,11 @@ class LLMGateway:
         order_id: str | None = None,
         stage: str = "llm_json",
         harness: str = "builtin-coder",
-        max_tokens: int = 8192,
+        max_tokens: int = 16384,
         temperature: float = 0.0,
         specs_override: tuple[tuple[str, str], ...] | None = None,
     ) -> tuple[Any, LLMResponse]:
-        """Single-turn JSON completion with stage-boundary fallback across providers on fresh context."""
+        """Single-turn JSON completion with 1 fresh-context JSON retry + stage-boundary fallback across providers."""
         candidates = self.resolve_stage_specs(role, override=specs_override)
         last_err: Exception | None = None
         for idx, (provider, model) in enumerate(candidates):
@@ -251,39 +257,49 @@ class LLMGateway:
                         "measured_effect": "pending_attempt",
                     }
                 )
-            try:
-                resp = await self.chat_turn(
-                    provider=provider,
-                    model=model,
-                    system_prompt=system_prompt,
-                    messages=[{"role": "user", "content": user_prompt}],
-                    tools=None,
-                    json_mode=True,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    run_id=run_id,
-                    order_id=order_id,
-                    stage=stage,
-                    harness=harness,
+            for json_try in range(2):
+                prompt_text = (
+                    user_prompt
+                    if json_try == 0
+                    else user_prompt + "\n\nIMPORTANT: Keep strings short, properly escape all quotes, and return ONE complete valid JSON object."
                 )
-                parsed = parse_json_payload(resp.text)
-                if idx > 0 and self.store is not None:
-                    self.store.append_routing_log(
-                        {
-                            "run_id": run_id,
-                            "order_id": order_id,
-                            "stage": stage,
-                            "reason": "Stage-boundary fallback succeeded",
-                            "before": f"{candidates[idx - 1][0]}/{candidates[idx - 1][1]}",
-                            "after": f"{provider}/{model}",
-                            "measured_effect": f"ok duration_ms={resp.duration_ms} tokens={resp.total_tokens}",
-                        }
+                try:
+                    resp = await self.chat_turn(
+                        provider=provider,
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=[{"role": "user", "content": prompt_text}],
+                        tools=None,
+                        json_mode=True,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        run_id=run_id,
+                        order_id=order_id,
+                        stage=stage,
+                        harness=harness,
                     )
-                return parsed, resp
-            except Exception as exc:
-                last_err = exc
-                logger.warning("Stage %s candidate %s/%s failed: %s", stage, provider, model, redact_string(str(exc)))
-                continue
+                    parsed = parse_json_payload(resp.text)
+                    if idx > 0 and self.store is not None:
+                        self.store.append_routing_log(
+                            {
+                                "run_id": run_id,
+                                "order_id": order_id,
+                                "stage": stage,
+                                "reason": "Stage-boundary fallback succeeded",
+                                "before": f"{candidates[idx - 1][0]}/{candidates[idx - 1][1]}",
+                                "after": f"{provider}/{model}",
+                                "measured_effect": f"ok duration_ms={resp.duration_ms} tokens={resp.total_tokens}",
+                            }
+                        )
+                    return parsed, resp
+                except json.JSONDecodeError as exc:
+                    last_err = exc
+                    logger.warning("Stage %s %s/%s malformed JSON (try %d): %s", stage, provider, model, json_try + 1, exc)
+                    continue
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning("Stage %s candidate %s/%s failed: %s", stage, provider, model, redact_string(str(exc)))
+                    break
         raise LLMGatewayError(
             candidates[-1][0] if candidates else "none",
             candidates[-1][1] if candidates else "none",
@@ -315,7 +331,7 @@ class LLMGateway:
             await self._rate_limit(provider)
             try:
                 if provider == "gemini":
-                    resp = await self._call_gemini(
+                    coro = self._call_gemini(
                         model=model,
                         system_prompt=system_prompt,
                         messages=messages,
@@ -325,7 +341,7 @@ class LLMGateway:
                         temperature=temperature,
                     )
                 elif provider in ("openrouter", "openai"):
-                    resp = await self._call_openai_compat(
+                    coro = self._call_openai_compat(
                         provider=provider,
                         model=model,
                         system_prompt=system_prompt,
@@ -337,6 +353,8 @@ class LLMGateway:
                     )
                 else:
                     raise LLMGatewayError(provider, model, f"Unsupported provider {provider!r}")
+
+                resp = await asyncio.wait_for(coro, timeout=self._call_wall_timeout_s)
 
                 resp.duration_ms = int((time.monotonic() - t0) * 1000)
                 if self.store is not None:
@@ -369,9 +387,9 @@ class LLMGateway:
                     await asyncio.sleep(delay)
                     continue
                 break
-            except httpx.TimeoutException as exc:
-                last_exc = LLMGatewayError(provider, model, f"Read/connect timeout after {self._timeout.read}s: {exc}")
-                # Fail over quickly to the next candidate at stage boundary rather than stalling 3x on a slow model
+            except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+                last_exc = LLMGatewayError(provider, model, f"Wall/read timeout after {self._call_wall_timeout_s}s: {exc}")
+                # Fail over quickly to the next candidate at stage boundary rather than stalling on a slow model
                 break
             except httpx.TransportError as exc:
                 last_exc = LLMGatewayError(provider, model, f"Network/transport error: {exc}")
@@ -584,9 +602,12 @@ class LLMGateway:
         body: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": min(max_tokens, 8192),
             "messages": oa_msgs,
         }
+        if provider == "openrouter":
+            # Prevent reasoning models from burning all tokens in multi-minute hidden monologues
+            body["reasoning"] = {"effort": "minimal", "exclude": True}
         if json_mode and not tools:
             body["response_format"] = {"type": "json_object"}
         if tools:

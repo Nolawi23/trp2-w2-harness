@@ -26,7 +26,7 @@ RULES:
 1. Base EVERY rule strictly on the provided client request, policy documents, persona Q&A transcripts, and discovered world MCP tool schemas.
 2. Separate CONFIRMED FACTS (citing exact source: e.g. "policy:returns", "persona:tomas:Q3", "request_text") from DEFAULTS (anything ambiguous or unanswered, with explicit assumption, reason, and risk_if_wrong).
 3. Never invent tool names or field names not present in `world_tools.app_tools`.
-4. Capture exact arithmetic formulas, money units (e.g., integer cents vs decimal dollars), rounding, timezone/day-0 rules, inclusive vs exclusive thresholds (e.g., > 250 vs >= 250), approval channels (exact format without # if stated), escalation triggers, duplicate/idempotency rules, reply format/signature, and `pin_existing_entities` / `side_effect_order`.
+4. Enumerate EVERY SINGLE distinct rule/clause from `policy_docs` and `qa_transcript` as its OWN separate object inside `rules[]` (NEVER collapse or skip policy rules!). Capture exact arithmetic formulas, money units (e.g., integer cents vs decimal dollars), rounding, timezone/day-0 rules, inclusive vs exclusive thresholds (e.g., > 250 vs >= 250), approval channels (exact format without # if stated), escalation triggers, duplicate/idempotency rules, reply format/signature, and `pin_existing_entities` / `side_effect_order`.
 5. Output ONLY a valid JSON object matching the exact schema requested. No markdown fences or prose."""
 
 _GAP_PLANNER_PROMPT = """You are planning targeted SINGLE-TOPIC follow-up discovery questions for simulated client personas.
@@ -360,7 +360,7 @@ async def synthesize_mold(
         order_id=bundle.order_id,
         stage=f"mold_synthesis_{version}",
         harness="builtin-coder",
-        max_tokens=8192,
+        max_tokens=16384,
     )
     if not isinstance(mold, dict):
         raise ValueError("Mold synthesis did not return a JSON object")
