@@ -290,3 +290,22 @@ async def test_front_door_schedule_job_routes_without_ticket_id(tmp_path: Path) 
         assert store.get_ticket_policy("prod-s", "schedule.daily_summary") is None
     finally:
         store.close()
+
+
+def test_redaction_preserves_token_counts_while_redacting_secret_tokens() -> None:
+    from harness.redaction import redact_data
+
+    out = redact_data(
+        {
+            "prompt_tokens": 512,
+            "completion_tokens": 128,
+            "total_tokens": 640,
+            "app_token": "eyJfake.jwt.value",
+            "factory_token": "secret-factory",
+        }
+    )
+    assert out["prompt_tokens"] == 512
+    assert out["completion_tokens"] == 128
+    assert out["total_tokens"] == 640
+    assert out["app_token"] == "[REDACTED]"
+    assert out["factory_token"] == "[REDACTED]"

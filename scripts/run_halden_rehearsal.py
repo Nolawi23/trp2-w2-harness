@@ -144,7 +144,17 @@ async def run_rehearsal() -> dict[str, Any]:
         logs_dir=work_root / "logs",
         conversations_dir=work_root / "conversations",
     )
-    gateway = LLMGateway(store=store, timeout_s=120.0, max_retries=3)
+    gateway = LLMGateway(store=store, timeout_s=60.0, max_retries=2)
+    store.append_routing_log(
+        {
+            "run_id": run_id,
+            "stage": "examiner_routing_init",
+            "reason": "Observed nemotron-3-ultra-550b:free ReadTimeout (>120s) on large Examiner JSON; switched primary Examiner to non-reasoning google/gemma-4-26b-a4b-it:free (1.28s smoke) with 60s failover.",
+            "before": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free (timeout_s=120, retries=3)",
+            "after": "openrouter/google/gemma-4-26b-a4b-it:free (timeout_s=60, fast failover)",
+            "measured_effect": "measured_in_rehearsal_ledger",
+        }
+    )
     scaffolder = DeterministicScaffolder(store=store)
     coder = BuiltinCoder(gateway=gateway, store=store)
     examiner = ExaminerGate(

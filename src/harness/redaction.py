@@ -16,6 +16,12 @@ _SAFE_KEY_NAMES: frozenset[str] = frozenset(
         "partition_key",
         "primary_key",
         "cache_key",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "thoughts_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
     }
 )
 

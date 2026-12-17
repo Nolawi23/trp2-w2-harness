@@ -28,9 +28,9 @@ DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
-    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
-    ("openrouter", "z-ai/glm-5.3:free"),
     ("openrouter", "google/gemma-4-26b-a4b-it:free"),
+    ("openrouter", "z-ai/glm-5.3:free"),
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     ("gemini", "gemini-3.5-flash-lite"),
 )
 
@@ -147,8 +147,8 @@ class LLMGateway:
         keys_path: pathlib.Path | None = None,
         environ: dict[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout_s: float = 90.0,
-        max_retries: int = 3,
+        timeout_s: float = 60.0,
+        max_retries: int = 2,
     ) -> None:
         self.store = store
         env_merged = dict(os.environ if environ is None else environ)
@@ -369,8 +369,12 @@ class LLMGateway:
                     await asyncio.sleep(delay)
                     continue
                 break
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = LLMGatewayError(provider, model, f"Network/timeout error: {exc}")
+            except httpx.TimeoutException as exc:
+                last_exc = LLMGatewayError(provider, model, f"Read/connect timeout after {self._timeout.read}s: {exc}")
+                # Fail over quickly to the next candidate at stage boundary rather than stalling 3x on a slow model
+                break
+            except httpx.TransportError as exc:
+                last_exc = LLMGatewayError(provider, model, f"Network/transport error: {exc}")
                 if attempt < self._max_retries:
                     await asyncio.sleep(min(8.0, 1.5 ** attempt))
                     continue
