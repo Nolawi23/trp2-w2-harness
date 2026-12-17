@@ -18,6 +18,7 @@ from harness.config import (
     ConfigSafetyError,
     HarnessConfig,
 )
+from harness.autonomous_worker import AutonomousOrderWorker
 from harness.front_door import FrontDoor
 from harness.halden_app import HaldenOrderWorker
 from harness.relay import RelayWorker
@@ -80,6 +81,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Pause after discovery & mold table and wait for state/go-<order_id>.flag before mark_build_complete.",
     )
+    parser.add_argument(
+        "--worker",
+        choices=("autonomous", "halden"),
+        default="autonomous",
+        help="Runtime order worker implementation (default: autonomous).",
+    )
+    parser.add_argument(
+        "--publish-mode",
+        choices=("local", "github"),
+        default="local",
+        help="Product repo publish target (default: local bare remote; use github for Friday bot repos).",
+    )
+    parser.add_argument(
+        "--allow-pre-friday-github",
+        action="store_true",
+        help="Allow non-Friday dev GitHub publish smoke test before Fri 09:00 EAT.",
+    )
     return parser
 
 
@@ -99,7 +117,13 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str,
 
 
 async def _run_worker(
-    config: HarnessConfig, relay_key: str, *, enable_llm_extractor: bool = False
+    config: HarnessConfig,
+    relay_key: str,
+    *,
+    enable_llm_extractor: bool = False,
+    worker_kind: str = "autonomous",
+    publish_mode: str = "local",
+    allow_pre_friday_github: bool = False,
 ) -> None:
     store = StateStore(
         db_path=config.db_path,  # type: ignore[arg-type]
@@ -109,16 +133,28 @@ async def _run_worker(
         conversations_dir=config.conversations_dir,
     )
     front_door = FrontDoor(config, store)
-    halden_worker: HaldenOrderWorker | None = None
+    active_worker: HaldenOrderWorker | AutonomousOrderWorker | None = None
     if config.mode == "runtime":
-        halden_worker = HaldenOrderWorker(
-            config,
-            store,
-            front_door,
-            enable_llm_extractor=enable_llm_extractor,
-        )
-        front_door.order_runner = halden_worker
-        await halden_worker.resume_pending_orders()
+        if worker_kind == "halden":
+            halden_worker = HaldenOrderWorker(
+                config,
+                store,
+                front_door,
+                enable_llm_extractor=enable_llm_extractor,
+            )
+            front_door.order_runner = halden_worker
+            await halden_worker.resume_pending_orders()
+            active_worker = halden_worker
+        else:
+            auto_worker = AutonomousOrderWorker(
+                config,
+                store,
+                front_door,
+                publish_mode=publish_mode,
+                allow_pre_friday_github=allow_pre_friday_github,
+            )
+            front_door.order_runner = auto_worker
+            active_worker = auto_worker
 
     worker = RelayWorker(config, store, front_door, relay_key=relay_key)
 
@@ -132,13 +168,15 @@ async def _run_worker(
     try:
         await worker.run_forever()
     finally:
-        if halden_worker is not None:
-            await halden_worker.aclose()
+        if active_worker is not None:
+            await active_worker.aclose()
         store.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
+        parser = build_parser()
+        raw_args = parser.parse_args(argv)
         config, log_level, enable_llm_extractor = parse_config(argv)
         relay_key = config.resolve_relay_key()
     except ConfigSafetyError as exc:
@@ -157,16 +195,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     logging.getLogger(__name__).info(
-        "Starting trp2-w2-harness (env=%s mode=%s poll_wait_s=%d poll_concurrency=%d llm_extractor=%s)",
+        "Starting trp2-w2-harness (env=%s mode=%s worker=%s publish=%s poll_wait_s=%d poll_concurrency=%d)",
         config.env,
         config.mode,
+        raw_args.worker,
+        raw_args.publish_mode,
         config.poll_wait_s,
         config.poll_concurrency,
-        enable_llm_extractor,
     )
 
     try:
-        asyncio.run(_run_worker(config, relay_key, enable_llm_extractor=enable_llm_extractor))
+        asyncio.run(
+            _run_worker(
+                config,
+                relay_key,
+                enable_llm_extractor=enable_llm_extractor,
+                worker_kind=raw_args.worker,
+                publish_mode=raw_args.publish_mode,
+                allow_pre_friday_github=bool(raw_args.allow_pre_friday_github),
+            )
+        )
     except KeyboardInterrupt:
         pass
     return 0

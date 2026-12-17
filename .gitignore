@@ -27,5 +27,6 @@ dist/
 state/
 logs/
 dev-logs/
+rehearsal-halden/
 notes/
 .DS_Store
