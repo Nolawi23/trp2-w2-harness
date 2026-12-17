@@ -192,6 +192,7 @@ class StateStore:
                     run_id TEXT,
                     active_version TEXT NOT NULL,
                     latest_order_id TEXT,
+                    pin_existing_entities INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
 
@@ -225,6 +226,8 @@ class StateStore:
                     run_id TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
                     received_at TEXT NOT NULL,
                     processed_at TEXT,
                     UNIQUE (run_id, webhook_id),
@@ -270,6 +273,19 @@ class StateStore:
                 );
                 """
             )
+            # Safe additive migrations for existing DBs
+            prod_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(products);").fetchall()}
+            if "pin_existing_entities" not in prod_cols:
+                self._conn.execute(
+                    "ALTER TABLE products ADD COLUMN pin_existing_entities INTEGER NOT NULL DEFAULT 1;"
+                )
+            wh_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(webhook_outbox);").fetchall()}
+            if "retry_count" not in wh_cols:
+                self._conn.execute(
+                    "ALTER TABLE webhook_outbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "last_error" not in wh_cols:
+                self._conn.execute("ALTER TABLE webhook_outbox ADD COLUMN last_error TEXT;")
 
     def close(self) -> None:
         with self._lock:
@@ -533,22 +549,30 @@ class StateStore:
         *,
         run_id: str | None = None,
         order_id: str | None = None,
+        pin_existing_entities: bool | None = None,
     ) -> None:
         if not isinstance(version, str) or not version.strip():
             raise ValueError("version must be a non-empty string")
         now = utc_now_iso()
+        pin_int = 1 if pin_existing_entities is None else (1 if pin_existing_entities else 0)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO products (product_id, run_id, active_version, latest_order_id, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO products (
+                    product_id, run_id, active_version, latest_order_id, pin_existing_entities, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(product_id) DO UPDATE SET
                     run_id = COALESCE(excluded.run_id, products.run_id),
                     active_version = excluded.active_version,
                     latest_order_id = COALESCE(excluded.latest_order_id, products.latest_order_id),
+                    pin_existing_entities = CASE
+                        WHEN ? IS NULL THEN products.pin_existing_entities
+                        ELSE excluded.pin_existing_entities
+                    END,
                     updated_at = excluded.updated_at
                 """,
-                (product_id, run_id, version, order_id, now),
+                (product_id, run_id, version, order_id, pin_int, now, pin_existing_entities),
             )
 
     def get_product_version(self, product_id: str) -> str | None:
@@ -568,27 +592,41 @@ class StateStore:
             return str(row["run_id"]) if row and row["run_id"] else None
 
     # ------------------------------------------------------------------
-    # Per-ticket policy_version pinning across v1 -> v2
+    # Per-entity policy_version pinning across v1 -> v2 (atomic inside txn)
     # ------------------------------------------------------------------
-    def pin_or_get_ticket_policy(
+    def pin_or_get_entity_policy(
         self,
         *,
         product_id: str,
-        ticket_id: str,
-        default_policy_version: str,
+        entity_key: str | None,
         first_request_id: str,
+        fallback_version: str = "1.0.0",
     ) -> str:
-        """Pin policy_version when a ticket is first accepted; return pinned version thereafter."""
+        """Atomically read active_version and (if enabled by Mold & entity_key present) pin in ONE txn.
+
+        Prevents cutover race where active_version changes between reading it and inserting the pin.
+        """
         now = utc_now_iso()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                prod_row = self._conn.execute(
+                    "SELECT active_version, pin_existing_entities FROM products WHERE product_id = ?",
+                    (product_id,),
+                ).fetchone()
+                active_ver = str(prod_row["active_version"]) if prod_row else fallback_version
+                pin_enabled = bool(prod_row["pin_existing_entities"]) if prod_row else True
+
+                if not entity_key or not pin_enabled:
+                    self._conn.execute("COMMIT;")
+                    return active_ver
+
                 existing = self._conn.execute(
                     """
                     SELECT policy_version FROM ticket_policies
                     WHERE product_id = ? AND ticket_id = ?
                     """,
-                    (product_id, ticket_id),
+                    (product_id, entity_key),
                 ).fetchone()
                 if existing is not None:
                     self._conn.execute("COMMIT;")
@@ -599,13 +637,29 @@ class StateStore:
                         product_id, ticket_id, policy_version, first_request_id, created_at
                     ) VALUES (?, ?, ?, ?, ?)
                     """,
-                    (product_id, ticket_id, default_policy_version, first_request_id, now),
+                    (product_id, entity_key, active_ver, first_request_id, now),
                 )
                 self._conn.execute("COMMIT;")
-                return default_policy_version
+                return active_ver
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    def pin_or_get_ticket_policy(
+        self,
+        *,
+        product_id: str,
+        ticket_id: str,
+        default_policy_version: str,
+        first_request_id: str,
+    ) -> str:
+        """Backward-compatible wrapper reading products.active_version inside the pin transaction."""
+        return self.pin_or_get_entity_policy(
+            product_id=product_id,
+            entity_key=ticket_id,
+            first_request_id=first_request_id,
+            fallback_version=default_policy_version,
+        )
 
     def get_ticket_policy(self, product_id: str, ticket_id: str) -> str | None:
         with self._lock:
@@ -820,6 +874,20 @@ class StateStore:
                 (status, now, outbox_id),
             )
 
+    def requeue_webhook_outbox(self, outbox_id: int, reason: str) -> None:
+        """Keep webhook pending for retry (e.g., unknown approval_id racing with intent bind)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE webhook_outbox
+                SET status = 'pending',
+                    retry_count = retry_count + 1,
+                    last_error = ?
+                WHERE id = ?
+                """,
+                (reason[:500], outbox_id),
+            )
+
     # ------------------------------------------------------------------
     # Pending Approvals & Per-Ticket Decisions (Exactly-Once + v1->v2 Pinning)
     # ------------------------------------------------------------------
@@ -841,6 +909,91 @@ class StateStore:
             created_at=row["created_at"],
             decided_at=row["decided_at"],
         )
+
+    def save_approval_intent(
+        self,
+        *,
+        intent_key: str,
+        product_id: str,
+        run_id: str,
+        ticket_id: str,
+        order_id: str,
+        line_id: str | None,
+        policy_version: str,
+        action: str,
+        amount_cents: int,
+        reason: str,
+        rules: list[str],
+    ) -> PendingApprovalRecord:
+        """Persist approval intent with policy_version BEFORE calling the world approval tool."""
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO pending_approvals (
+                    approval_id, product_id, run_id, ticket_id, order_id, line_id,
+                    policy_version, action, amount_cents, reason, rules_json,
+                    status, created_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent_pending', ?, NULL)
+                """,
+                (
+                    intent_key,
+                    product_id,
+                    run_id,
+                    ticket_id,
+                    order_id,
+                    line_id,
+                    policy_version,
+                    action,
+                    int(amount_cents),
+                    reason,
+                    json.dumps(rules, ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM pending_approvals WHERE run_id = ? AND approval_id = ?",
+                (run_id, intent_key),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_pending_approval(row)
+
+    def bind_approval_id(
+        self, *, run_id: str, intent_key: str, approval_id: str
+    ) -> PendingApprovalRecord | None:
+        """Atomically re-key a pre-saved approval intent to the world's returned approval_id."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing_bound = self._conn.execute(
+                    "SELECT * FROM pending_approvals WHERE run_id = ? AND approval_id = ?",
+                    (run_id, approval_id),
+                ).fetchone()
+                if existing_bound is not None:
+                    self._conn.execute(
+                        "DELETE FROM pending_approvals WHERE run_id = ? AND approval_id = ? AND status = 'intent_pending'",
+                        (run_id, intent_key),
+                    )
+                    self._conn.execute("COMMIT;")
+                    return self._row_to_pending_approval(existing_bound)
+
+                self._conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET approval_id = ?, status = 'pending'
+                    WHERE run_id = ? AND approval_id = ?
+                    """,
+                    (approval_id, run_id, intent_key),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM pending_approvals WHERE run_id = ? AND approval_id = ?",
+                    (run_id, approval_id),
+                ).fetchone()
+                self._conn.execute("COMMIT;")
+                return self._row_to_pending_approval(row) if row else None
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
 
     def save_pending_approval(
         self,
@@ -1090,3 +1243,14 @@ class StateStore:
     def append_relay_envelope_log(self, entry: dict[str, Any]) -> Path:
         payload = {"timestamp": utc_now_iso(), **entry}
         return self._append_jsonl(self.logs_dir / "relay-envelopes.jsonl", payload)
+
+    def append_routing_log(self, entry: dict[str, Any]) -> Path:
+        """Record every routing change with its reason and measured effect (Final 3 rubric)."""
+        payload = {"timestamp": utc_now_iso(), **entry}
+        return self._append_jsonl(self.ledger_dir / "routing-changes.jsonl", payload)
+
+    def append_builder_access_log(self, run_id: str, entry: dict[str, Any]) -> Path:
+        """Append allowed & denied builder file-access events for isolation audit."""
+        safe = _safe_filename(run_id, fallback="synthetic")
+        payload = {"timestamp": utc_now_iso(), **entry}
+        return self._append_jsonl(self.ledger_dir / f"builder-access-{safe}.jsonl", payload)

@@ -11,7 +11,12 @@ CONTRACT_VERSION = "1"
 HARNESS_NAME = "trp2-w2-harness"
 HARNESS_VERSION = "0.1.0"
 REGISTERED_HARNESSES: tuple[str, ...] = ("deterministic-scaffolder", "builtin-coder")
-DEFAULT_MODELS: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.5-pro")
+DEFAULT_MODELS: tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "z-ai/glm-5.3:free",
+)
 DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay"
 
 MAX_CONCURRENT_POLLS = 4

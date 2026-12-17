@@ -1,0 +1,651 @@
+"""Unified async LLM Gateway (Gemini REST + OpenRouter OpenAI-compatible) with stage-boundary routing & ledger accounting."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import pathlib
+import random
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from harness.redaction import redact_string
+from harness.storage import StateStore, utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+# Live-verified free-tier models (smoke-tested 17 Dec 2026 against ~/.config/trp2/keys.env)
+DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
+    ("gemini", "gemini-3-flash-preview"),
+    ("gemini", "gemini-3.5-flash-lite"),
+    ("openrouter", "z-ai/glm-5.3:free"),
+)
+
+DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+    ("openrouter", "z-ai/glm-5.3:free"),
+    ("openrouter", "google/gemma-4-26b-a4b-it:free"),
+    ("gemini", "gemini-3.5-flash-lite"),
+)
+
+DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
+    ("gemini", "gemini-3-flash-preview"),
+    ("gemini", "gemini-3.5-flash-lite"),
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+)
+
+DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
+
+
+class LLMGatewayError(RuntimeError):
+    """Raised when an LLM request fails after bounded retries."""
+
+    def __init__(self, provider: str, model: str, message: str, status_code: int | None = None) -> None:
+        self.provider = provider
+        self.model = model
+        self.status_code = status_code
+        super().__init__(f"[{provider}/{model}] {redact_string(message)}")
+
+
+@dataclass(slots=True)
+class ToolCallRequest:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(slots=True)
+class LLMResponse:
+    provider: str
+    model: str
+    text: str
+    tool_calls: list[ToolCallRequest] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0
+    raw_assistant_message: dict[str, Any] = field(default_factory=dict)
+
+
+def load_keys_env(path: pathlib.Path | None = None) -> dict[str, str]:
+    """Load key=value pairs from keys.env without mutating global env or logging values."""
+    target = path or DEFAULT_KEYS_PATH
+    result: dict[str, str] = {}
+    try:
+        if not target.exists():
+            return result
+        for raw in target.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and v:
+                result[k] = v
+    except OSError:
+        return result
+    return result
+
+
+def parse_json_payload(text: str) -> Any:
+    """Extract JSON object or array from model output (handling markdown code fences)."""
+    if not isinstance(text, str):
+        raise ValueError("Expected string output for JSON parsing")
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        # Try finding outermost {...} or [...]
+        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+            start = stripped.find(open_ch)
+            end = stripped.rfind(close_ch)
+            if start != -1 and end > start:
+                return json.loads(stripped[start : end + 1])
+        raise
+
+
+def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip JSON Schema keys unsupported by Gemini functionDeclarations."""
+    allowed = {"type", "description", "properties", "required", "items", "enum"}
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k not in allowed:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _sanitize_gemini_schema(pv) if isinstance(pv, dict) else pv for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _sanitize_gemini_schema(v)
+        elif k == "type" and isinstance(v, str):
+            out[k] = v.upper()
+        else:
+            out[k] = v
+    return out
+
+
+class LLMGateway:
+    """Async multi-provider LLM client enforcing stage-boundary provider isolation and ledger logging."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore | None = None,
+        keys_path: pathlib.Path | None = None,
+        environ: dict[str, str] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_s: float = 90.0,
+        max_retries: int = 3,
+    ) -> None:
+        self.store = store
+        env_merged = dict(os.environ if environ is None else environ)
+        if keys_path is not None or environ is None:
+            for k, v in load_keys_env(keys_path).items():
+                env_merged.setdefault(k, v)
+        self._env = env_merged
+        self._transport = transport
+        self._timeout = httpx.Timeout(connect=10.0, read=timeout_s, write=15.0, pool=10.0)
+        self._max_retries = max_retries
+        self._provider_locks: dict[str, asyncio.Lock] = {}
+        self._last_call_ts: dict[str, float] = {}
+        self._min_interval_s: dict[str, float] = {
+            "gemini": 0.4,
+            "openrouter": 1.2,
+            "openai": 0.2,
+        }
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    def has_provider(self, provider: str) -> bool:
+        if provider == "gemini":
+            return bool(self._env.get("GEMINI_API_KEY") or self._env.get("GOOGLE_API_KEY"))
+        if provider == "openrouter":
+            return bool(self._env.get("OPENROUTER_API_KEY"))
+        if provider == "openai":
+            return bool(self._env.get("SIMHOURS_MODEL_OPENAI_BASE_URL") and self._env.get("SIMHOURS_MODEL_API_KEY"))
+        return False
+
+    def resolve_stage_specs(
+        self,
+        role: str,
+        *,
+        override: tuple[tuple[str, str], ...] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Return available (provider, model) candidates for a stage role."""
+        if override:
+            specs = list(override)
+        elif role == "builder":
+            specs = list(DEFAULT_BUILDER_SPECS)
+        elif role == "examiner":
+            specs = list(DEFAULT_EXAMINER_SPECS)
+        else:
+            specs = list(DEFAULT_PLANNER_SPECS)
+        available = [(p, m) for p, m in specs if self.has_provider(p)]
+        return available or specs
+
+    async def _rate_limit(self, provider: str) -> None:
+        lock = self._provider_locks.setdefault(provider, asyncio.Lock())
+        async with lock:
+            min_gap = self._min_interval_s.get(provider, 0.5)
+            now = time.monotonic()
+            last = self._last_call_ts.get(provider, 0.0)
+            wait = min_gap - (now - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_call_ts[provider] = time.monotonic()
+
+    async def complete_json(
+        self,
+        *,
+        role: str,
+        system_prompt: str,
+        user_prompt: str,
+        run_id: str,
+        order_id: str | None = None,
+        stage: str = "llm_json",
+        harness: str = "builtin-coder",
+        max_tokens: int = 8192,
+        temperature: float = 0.0,
+        specs_override: tuple[tuple[str, str], ...] | None = None,
+    ) -> tuple[Any, LLMResponse]:
+        """Single-turn JSON completion with stage-boundary fallback across providers on fresh context."""
+        candidates = self.resolve_stage_specs(role, override=specs_override)
+        last_err: Exception | None = None
+        for idx, (provider, model) in enumerate(candidates):
+            if idx > 0 and self.store is not None:
+                prev_p, prev_m = candidates[idx - 1]
+                self.store.append_routing_log(
+                    {
+                        "run_id": run_id,
+                        "order_id": order_id,
+                        "stage": stage,
+                        "reason": f"Stage-boundary fallback after failure: {redact_string(str(last_err))[:200]}",
+                        "before": f"{prev_p}/{prev_m}",
+                        "after": f"{provider}/{model}",
+                        "measured_effect": "pending_attempt",
+                    }
+                )
+            try:
+                resp = await self.chat_turn(
+                    provider=provider,
+                    model=model,
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    tools=None,
+                    json_mode=True,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=stage,
+                    harness=harness,
+                )
+                parsed = parse_json_payload(resp.text)
+                if idx > 0 and self.store is not None:
+                    self.store.append_routing_log(
+                        {
+                            "run_id": run_id,
+                            "order_id": order_id,
+                            "stage": stage,
+                            "reason": "Stage-boundary fallback succeeded",
+                            "before": f"{candidates[idx - 1][0]}/{candidates[idx - 1][1]}",
+                            "after": f"{provider}/{model}",
+                            "measured_effect": f"ok duration_ms={resp.duration_ms} tokens={resp.total_tokens}",
+                        }
+                    )
+                return parsed, resp
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Stage %s candidate %s/%s failed: %s", stage, provider, model, redact_string(str(exc)))
+                continue
+        raise LLMGatewayError(
+            candidates[-1][0] if candidates else "none",
+            candidates[-1][1] if candidates else "none",
+            f"All stage candidates failed for {stage}: {last_err}",
+        )
+
+    async def chat_turn(
+        self,
+        *,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        json_mode: bool = False,
+        max_tokens: int = 8192,
+        temperature: float = 0.0,
+        run_id: str = "local",
+        order_id: str | None = None,
+        stage: str = "llm_turn",
+        harness: str = "builtin-coder",
+    ) -> LLMResponse:
+        """Execute ONE turn against a pinned provider/model (never switches provider mid-thread)."""
+        started_at = utc_now_iso()
+        t0 = time.monotonic()
+        last_exc: Exception | None = None
+
+        for attempt in range(1, self._max_retries + 1):
+            await self._rate_limit(provider)
+            try:
+                if provider == "gemini":
+                    resp = await self._call_gemini(
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
+                        json_mode=json_mode,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                elif provider in ("openrouter", "openai"):
+                    resp = await self._call_openai_compat(
+                        provider=provider,
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
+                        json_mode=json_mode,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                else:
+                    raise LLMGatewayError(provider, model, f"Unsupported provider {provider!r}")
+
+                resp.duration_ms = int((time.monotonic() - t0) * 1000)
+                if self.store is not None:
+                    self.store.append_ledger_log(
+                        run_id=run_id,
+                        order_id=order_id,
+                        stage=stage,
+                        status="ok",
+                        started_at=started_at,
+                        ended_at=utc_now_iso(),
+                        duration_ms=resp.duration_ms,
+                        details={
+                            "harness": harness,
+                            "provider": provider,
+                            "model": model,
+                            "prompt_tokens": resp.prompt_tokens,
+                            "completion_tokens": resp.completion_tokens,
+                            "total_tokens": resp.total_tokens,
+                            "cost_usd": resp.cost_usd,
+                            "tool_call_count": len(resp.tool_calls),
+                            "attempt": attempt,
+                        },
+                    )
+                return resp
+            except LLMGatewayError as exc:
+                last_exc = exc
+                retryable = exc.status_code in (429, 500, 502, 503, 504)
+                if retryable and attempt < self._max_retries:
+                    delay = min(12.0, (1.5 ** attempt) + random.uniform(0.1, 0.5))
+                    await asyncio.sleep(delay)
+                    continue
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = LLMGatewayError(provider, model, f"Network/timeout error: {exc}")
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(8.0, 1.5 ** attempt))
+                    continue
+                break
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if self.store is not None:
+            self.store.append_ledger_log(
+                run_id=run_id,
+                order_id=order_id,
+                stage=stage,
+                status="failed",
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                duration_ms=duration_ms,
+                details={
+                    "harness": harness,
+                    "provider": provider,
+                    "model": model,
+                    "attempts": self._max_retries,
+                },
+                error=redact_string(str(last_exc)),
+            )
+        assert last_exc is not None
+        raise last_exc
+
+    async def _call_gemini(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        json_mode: bool,
+        max_tokens: int,
+        temperature: float,
+    ) -> LLMResponse:
+        api_key = (self._env.get("GEMINI_API_KEY") or self._env.get("GOOGLE_API_KEY") or "").strip()
+        if not api_key:
+            raise LLMGatewayError("gemini", model, "Missing GEMINI_API_KEY")
+
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            if role == "user":
+                contents.append({"role": "user", "parts": [{"text": str(msg.get("content") or "")}]})
+            elif role == "assistant":
+                # Preserve exact raw Gemini parts (including thoughtSignature if present!)
+                raw_parts = msg.get("_gemini_parts")
+                if isinstance(raw_parts, list) and raw_parts:
+                    contents.append({"role": "model", "parts": raw_parts})
+                else:
+                    parts: list[dict[str, Any]] = []
+                    if msg.get("content"):
+                        parts.append({"text": str(msg["content"])})
+                    for tc in msg.get("tool_calls", []):
+                        parts.append({"functionCall": {"name": tc["name"], "args": tc.get("arguments", {})}})
+                    contents.append({"role": "model", "parts": parts or [{"text": ""}]})
+            elif role == "tool":
+                # Batch contiguous tool responses under one user turn
+                fr_part = {
+                    "functionResponse": {
+                        "name": str(msg.get("name") or "tool"),
+                        "response": msg.get("response") if isinstance(msg.get("response"), dict) else {"result": msg.get("content")},
+                    }
+                }
+                if contents and contents[-1]["role"] == "user" and any("functionResponse" in p for p in contents[-1]["parts"]):
+                    contents[-1]["parts"].append(fr_part)
+                else:
+                    contents.append({"role": "user", "parts": [fr_part]})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        }
+        if json_mode and not tools:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        if tools:
+            decls = []
+            for t in tools:
+                decls.append(
+                    {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": _sanitize_gemini_schema(t.get("parameters", {"type": "object", "properties": {}})),
+                    }
+                )
+            body["tools"] = [{"functionDeclarations": decls}]
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        resp = await self._get_client().post(
+            url,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+        )
+        if resp.status_code != 200:
+            raise LLMGatewayError("gemini", model, f"HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code)
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise LLMGatewayError("gemini", model, f"No candidates returned: {str(data)[:250]}")
+        parts = candidates[0].get("content", {}).get("parts") or []
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCallRequest] = []
+        for idx, p in enumerate(parts):
+            if p.get("thought"):
+                continue
+            if "text" in p and isinstance(p["text"], str):
+                text_chunks.append(p["text"])
+            if "functionCall" in p and isinstance(p["functionCall"], dict):
+                fc = p["functionCall"]
+                args = fc.get("args")
+                tool_calls.append(
+                    ToolCallRequest(
+                        id=f"gem_tc_{idx}_{fc.get('name', 'tool')}",
+                        name=str(fc.get("name") or ""),
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
+
+        usage = data.get("usageMetadata") or {}
+        pt = int(usage.get("promptTokenCount") or 0)
+        ct = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+        tt = int(usage.get("totalTokenCount") or (pt + ct))
+        return LLMResponse(
+            provider="gemini",
+            model=model,
+            text="".join(text_chunks).strip(),
+            tool_calls=tool_calls,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=tt,
+            cost_usd=0.0,
+            raw_assistant_message={
+                "role": "assistant",
+                "content": "".join(text_chunks).strip(),
+                "_gemini_parts": parts,
+                "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls],
+            },
+        )
+
+    async def _call_openai_compat(
+        self,
+        *,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        json_mode: bool,
+        max_tokens: int,
+        temperature: float,
+    ) -> LLMResponse:
+        if provider == "openrouter":
+            base_url = "https://openrouter.ai/api/v1"
+            api_key = (self._env.get("OPENROUTER_API_KEY") or "").strip()
+        else:
+            base_url = (self._env.get("SIMHOURS_MODEL_OPENAI_BASE_URL") or "").rstrip("/")
+            api_key = (self._env.get("SIMHOURS_MODEL_API_KEY") or "").strip()
+
+        if not base_url or not api_key:
+            raise LLMGatewayError(provider, model, f"Missing base_url or API key for {provider}")
+
+        oa_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for msg in messages:
+            role = msg.get("role", "user")
+            if role == "user":
+                oa_msgs.append({"role": "user", "content": str(msg.get("content") or "")})
+            elif role == "assistant":
+                raw_oa = msg.get("_openai_message")
+                if isinstance(raw_oa, dict):
+                    oa_msgs.append(raw_oa)
+                else:
+                    item: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+                    if msg.get("tool_calls"):
+                        item["tool_calls"] = [
+                            {
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": tc["name"],
+                                    "arguments": json.dumps(tc.get("arguments", {}), ensure_ascii=False),
+                                },
+                            }
+                            for tc in msg["tool_calls"]
+                        ]
+                    oa_msgs.append(item)
+            elif role == "tool":
+                oa_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(msg.get("tool_call_id") or "call_0"),
+                        "name": str(msg.get("name") or "tool"),
+                        "content": json.dumps(msg.get("response"), ensure_ascii=False)
+                        if isinstance(msg.get("response"), (dict, list))
+                        else str(msg.get("content") or ""),
+                    }
+                )
+
+        body: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": oa_msgs,
+        }
+        if json_mode and not tools:
+            body["response_format"] = {"type": "json_object"}
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                }
+                for t in tools
+            ]
+
+        resp = await self._get_client().post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=body,
+        )
+        if resp.status_code != 200:
+            raise LLMGatewayError(provider, model, f"HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code)
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMGatewayError(provider, model, f"No choices returned: {str(data)[:250]}")
+        msg_obj = choices[0].get("message") or {}
+        text = str(msg_obj.get("content") or "").strip()
+        tool_calls: list[ToolCallRequest] = []
+        for idx, tc in enumerate(msg_obj.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError:
+                parsed_args = {}
+            tool_calls.append(
+                ToolCallRequest(
+                    id=str(tc.get("id") or f"oa_tc_{idx}"),
+                    name=str(fn.get("name") or ""),
+                    arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                )
+            )
+
+        usage = data.get("usage") or {}
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        tt = int(usage.get("total_tokens") or (pt + ct))
+        cost = float(usage.get("cost") or 0.0)
+        return LLMResponse(
+            provider=provider,
+            model=model,
+            text=text,
+            tool_calls=tool_calls,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=tt,
+            cost_usd=cost,
+            raw_assistant_message={
+                "role": "assistant",
+                "content": text,
+                "_openai_message": msg_obj,
+                "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls],
+            },
+        )

@@ -53,6 +53,17 @@ def deterministic_product_id(
     return f"{slug}-{digest}"
 
 
+def _extract_entity_key(kind: str, payload: dict[str, Any]) -> str | None:
+    """Extract a generic entity key for policy pinning; returns None for jobs like schedule.<name>."""
+    if kind.startswith("schedule."):
+        return None
+    for field in ("ticket_id", "entity_id", "case_id", "claim_id", "conversation_id"):
+        val = payload.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _extract_webhook_entity_key(event_type: str, data: dict[str, Any]) -> str | None:
     approval_id = data.get("approval_id")
     if isinstance(approval_id, str) and approval_id.strip():
@@ -288,7 +299,6 @@ class FrontDoor:
 
             received_at = utc_now_iso()
             run_id = self.store.get_product_run_id(product_id) or "synthetic"
-            active_version = self.store.get_product_version(product_id) or "1.0.0"
 
             raw_ticket_id = payload.get("ticket_id")
             ticket_id = (
@@ -296,17 +306,16 @@ class FrontDoor:
                 if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
                 else None
             )
+            entity_key = _extract_entity_key(kind, payload)
 
-            # Pin policy_version on ticket acceptance so v1 tickets stay on v1 across v1 -> v2.
-            if ticket_id is not None:
-                served_version = self.store.pin_or_get_ticket_policy(
-                    product_id=product_id,
-                    ticket_id=ticket_id,
-                    default_policy_version=active_version,
-                    first_request_id=request_id,
-                )
-            else:
-                served_version = active_version
+            # Atomically read products.active_version & pin entity inside ONE SQLite transaction
+            # (respects Mold's pin_existing_entities setting; schedule.<name> gets active_version).
+            served_version = self.store.pin_or_get_entity_policy(
+                product_id=product_id,
+                entity_key=entity_key,
+                first_request_id=request_id,
+                fallback_version="1.0.0",
+            )
 
             if self.deliver_handler is not None:
                 raw_response = await self.deliver_handler(arguments, served_version)
