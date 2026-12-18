@@ -20,34 +20,44 @@ from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Live-verified models (updated 18 Dec 14:55 EAT after measured quotas & thinkingConfig check):
-# - DROPPED groq/qwen/qwen3.8-27b from codegen/examiner: enforced OTPM=1000 (cannot output >1k tokens/min).
-# - DROPPED openrouter gemma-4-26b (429), glm-5.3 (429), nemotron-3.5-lightning (empty), gemini-2.5-* (404).
-# - ROUTING UPDATE (18 Dec 14:55): gemini-3-flash-preview hit free daily RPD 429 during Rehearsal #3;
-#   moved gemini-3.5-flash-lite & gemini-3.1-flash-lite & gemini-flash-lite-latest ahead + added
-#   per-instance _quota_exhausted skip + thinkingBudget=1024 / maxOutputTokens>=16384 for Gemini 3.
+# Live-verified models (updated 18 Dec 21:20 EAT after smoke-testing funded program OpenRouter key):
+# - Primary Planner/Builder: openrouter/openai/gpt-4.1-mini (911ms live smoke, 16k output, zero 503 storms).
+# - Independent cross-family Examiner: openrouter/google/gemini-2.5-flash -> groq/openai/gpt-oss-120b.
+# - Fallbacks: gemini-3.1-flash-lite (0 503s in Run 1) ahead of gemini-3.5-flash-lite (13 503s in Run 1).
+# - DROPPED groq/qwen/qwen3.8-27b (OTPM=1000), openrouter gemma-4-26b/glm-5.3 (429), nemotron-3.5-lightning (empty).
 DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3.5-flash-lite"),
+    ("openrouter", "openai/gpt-4.1-mini"),
+    ("openrouter", "google/gemini-2.5-flash"),
     ("gemini", "gemini-3.1-flash-lite"),
-    ("gemini", "gemini-flash-lite-latest"),
-    ("gemini", "gemini-3-flash-preview"),
     ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-3.5-flash-lite"),
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
+    ("openrouter", "google/gemini-2.5-flash"),
     ("groq", "openai/gpt-oss-120b"),
-    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
-    ("gemini", "gemini-3.5-flash-lite"),
+    ("openrouter", "openai/gpt-4.1-mini"),
     ("gemini", "gemini-3.1-flash-lite"),
-    ("gemini", "gemini-flash-lite-latest"),
+    ("gemini", "gemini-3.5-flash-lite"),
 )
 
 DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3.5-flash-lite"),
+    ("openrouter", "openai/gpt-4.1-mini"),
+    ("openrouter", "google/gemini-2.5-flash"),
     ("gemini", "gemini-3.1-flash-lite"),
     ("groq", "openai/gpt-oss-120b"),
-    ("gemini", "gemini-flash-lite-latest"),
-    ("gemini", "gemini-3-flash-preview"),
+    ("gemini", "gemini-3.5-flash-lite"),
+)
+
+_OPENROUTER_REASONING_TOKENS: tuple[str, ...] = (
+    "nemotron",
+    "deepseek-r1",
+    "qwq",
+    "/o1",
+    "/o3",
+    "/o4",
+    "glm-5",
+    "thinking",
 )
 
 DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
@@ -183,10 +193,11 @@ class LLMGateway:
         self._min_interval_s: dict[str, float] = {
             "gemini": 3.5,
             "groq": 3.0,
-            "openrouter": 1.5,
+            "openrouter": 0.3,
             "openai": 0.2,
         }
         self._quota_exhausted: set[tuple[str, str]] = set()
+        self._degraded_503: dict[tuple[str, str], int] = {}
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -233,7 +244,9 @@ class LLMGateway:
         if not available:
             return specs
         healthy = [pair for pair in available if pair not in self._quota_exhausted]
-        return healthy or available
+        pool = healthy or available
+        # Demote models that repeatedly returned 503 behind healthier candidates
+        return sorted(pool, key=lambda pair: 1 if self._degraded_503.get(pair, 0) >= 2 else 0)
 
     async def _rate_limit(self, provider: str) -> None:
         lock = self._provider_locks.setdefault(provider, asyncio.Lock())
@@ -375,6 +388,7 @@ class LLMGateway:
                     raise LLMGatewayError(provider, model, f"Unsupported provider {provider!r}")
 
                 resp = await asyncio.wait_for(coro, timeout=self._call_wall_timeout_s)
+                self._degraded_503.pop((provider, model), None)
 
                 resp.duration_ms = int((time.monotonic() - t0) * 1000)
                 if self.store is not None:
@@ -408,12 +422,14 @@ class LLMGateway:
                     break
                 if exc.status_code == 413:
                     break
+                if exc.status_code == 503:
+                    self._degraded_503[(provider, model)] = self._degraded_503.get((provider, model), 0) + 1
                 retryable = exc.status_code in (429, 500, 502, 503, 504)
                 if retryable and attempt < self._max_retries:
                     delay = (
-                        min(20.0, max(1.0, exc.retry_after_s))
+                        min(12.0, max(1.0, exc.retry_after_s))
                         if exc.retry_after_s is not None
-                        else min(15.0, (2.0 ** attempt) + random.uniform(0.2, 0.8))
+                        else min(6.0, (1.5 ** attempt) + random.uniform(0.2, 0.6))
                     )
                     await asyncio.sleep(delay)
                     continue
@@ -636,14 +652,14 @@ class LLMGateway:
                     }
                 )
 
-        max_tok = min(max_tokens, 3200) if provider == "groq" else min(max_tokens, 8192)
+        max_tok = min(max_tokens, 6000) if provider == "groq" else min(max_tokens, 16384)
         body: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
             "max_tokens": max_tok,
             "messages": oa_msgs,
         }
-        if provider == "openrouter":
+        if provider == "openrouter" and any(tok in model.lower() for tok in _OPENROUTER_REASONING_TOKENS):
             # Prevent reasoning models from burning all tokens in multi-minute hidden monologues
             body["reasoning"] = {"effort": "minimal", "exclude": True}
         elif provider == "groq" and "gpt-oss" in model:

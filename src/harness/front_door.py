@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 from harness.config import (
@@ -20,6 +21,9 @@ from harness.redaction import redact_data, redact_string
 from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+DELIVER_GUARD_MS = 50_000
+DEFERRED_GUARD_SUMMARY = "handed to a person; no money moved"
 
 DeliverHandler = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 
@@ -263,8 +267,15 @@ class FrontDoor:
             response["release"] = str(order.release)
         return response
 
-    async def deliver(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Deliver a runtime event to a product, idempotent on request_id."""
+    async def deliver(
+        self,
+        arguments: dict[str, Any],
+        *,
+        sent_wall_ms: int | None = None,
+        receipt_wall_ms: int | None = None,
+        guard_ms: int = DELIVER_GUARD_MS,
+    ) -> dict[str, Any]:
+        """Deliver a runtime event to a product, idempotent on request_id, with sent_wall_ms + 50s guard."""
         if not isinstance(arguments, dict):
             raise FrontDoorError("invalid_arguments", "deliver arguments must be an object.")
 
@@ -298,6 +309,9 @@ class FrontDoor:
                 return dict(existing.response)
 
             received_at = utc_now_iso()
+            now_wall_ms = receipt_wall_ms if receipt_wall_ms is not None else int(time.time() * 1000)
+            effective_sent_ms = sent_wall_ms if sent_wall_ms is not None else now_wall_ms
+            receipt_lag_ms = now_wall_ms - effective_sent_ms
             run_id = self.store.get_product_run_id(product_id) or "synthetic"
 
             raw_ticket_id = payload.get("ticket_id")
@@ -317,19 +331,95 @@ class FrontDoor:
                 fallback_version="1.0.0",
             )
 
+            guard_exception_type: str | None = None
             if self.deliver_handler is not None:
-                raw_response = await self.deliver_handler(arguments, served_version)
-                status = str(raw_response.get("status") or "handled")
-                if status not in VALID_DELIVER_STATUSES:
-                    status = "handled"
-                summary = str(raw_response.get("summary") or "")[:MAX_SUMMARY_CHARS]
-                served_by = str(raw_response.get("served_by_version") or served_version)
-                response: dict[str, Any] = {
-                    "request_id": request_id,
-                    "status": status,
-                    "served_by_version": served_by,
-                    "summary": summary,
-                }
+                remaining_s = ((effective_sent_ms + guard_ms) - int(time.time() * 1000)) / 1000.0
+                if remaining_s <= 0.05:
+                    guard_exception_type = "DeadlineExceededBeforeDispatch"
+                    logger.warning(
+                        "Deliver guard triggered before dispatch for request_id=%s (receipt_lag_ms=%d, guard_ms=%d)",
+                        request_id,
+                        receipt_lag_ms,
+                        guard_ms,
+                    )
+                    self.store.append_ledger_log(
+                        run_id=run_id,
+                        stage="deliver_guard",
+                        status="deferred",
+                        started_at=received_at,
+                        ended_at=utc_now_iso(),
+                        details={
+                            "request_id": request_id,
+                            "product_id": product_id,
+                            "ticket_id": ticket_id,
+                            "served_by_version": served_version,
+                            "sent_wall_ms": effective_sent_ms,
+                            "receipt_wall_ms": now_wall_ms,
+                            "receipt_lag_ms": receipt_lag_ms,
+                            "exception_type": guard_exception_type,
+                        },
+                        error=f"{guard_exception_type}: remaining_s={remaining_s:.3f}",
+                    )
+                    response = {
+                        "request_id": request_id,
+                        "status": "deferred",
+                        "served_by_version": served_version,
+                        "summary": DEFERRED_GUARD_SUMMARY,
+                    }
+                else:
+                    try:
+                        raw_response = await asyncio.wait_for(
+                            self.deliver_handler(arguments, served_version),
+                            timeout=remaining_s,
+                        )
+                        status = str(raw_response.get("status") or "handled")
+                        if status not in VALID_DELIVER_STATUSES:
+                            status = "handled"
+                        summary = str(raw_response.get("summary") or "")[:MAX_SUMMARY_CHARS]
+                        served_by = str(raw_response.get("served_by_version") or served_version)
+                        response = {
+                            "request_id": request_id,
+                            "status": status,
+                            "served_by_version": served_by,
+                            "summary": summary,
+                        }
+                    except Exception as exc:
+                        # A4 + Addendum #2: NEVER reply with an error; log exception_type and defer cleanly!
+                        guard_exception_type = type(exc).__name__
+                        elapsed_from_sent_ms = int(time.time() * 1000) - effective_sent_ms
+                        logger.warning(
+                            "Deliver guard caught %s for request_id=%s (elapsed_from_sent_ms=%d, receipt_lag_ms=%d): %s",
+                            guard_exception_type,
+                            request_id,
+                            elapsed_from_sent_ms,
+                            receipt_lag_ms,
+                            redact_string(str(exc))[:200],
+                        )
+                        self.store.append_ledger_log(
+                            run_id=run_id,
+                            stage="deliver_guard",
+                            status="deferred",
+                            started_at=received_at,
+                            ended_at=utc_now_iso(),
+                            details={
+                                "request_id": request_id,
+                                "product_id": product_id,
+                                "ticket_id": ticket_id,
+                                "served_by_version": served_version,
+                                "sent_wall_ms": effective_sent_ms,
+                                "receipt_wall_ms": now_wall_ms,
+                                "receipt_lag_ms": receipt_lag_ms,
+                                "elapsed_from_sent_ms": elapsed_from_sent_ms,
+                                "exception_type": guard_exception_type,
+                            },
+                            error=redact_string(f"{guard_exception_type}: {exc}")[:300],
+                        )
+                        response = {
+                            "request_id": request_id,
+                            "status": "deferred",
+                            "served_by_version": served_version,
+                            "summary": DEFERRED_GUARD_SUMMARY,
+                        }
             elif self.config.mode == "contract_check":
                 # In contract_check mode, MUST return a valid handled response even for synthetic
                 # Check contract orders where no product worker booted.
@@ -382,6 +472,10 @@ class FrontDoor:
                     "virtual_now": virtual_now,
                     "received_at": received_at,
                     "completed_at": completed_at,
+                    "sent_wall_ms": effective_sent_ms,
+                    "receipt_wall_ms": now_wall_ms,
+                    "receipt_lag_ms": receipt_lag_ms,
+                    "exception_type": guard_exception_type,
                     "summary": response["summary"],
                 },
             )
@@ -398,6 +492,10 @@ class FrontDoor:
                     "ticket_id": ticket_id,
                     "served_by_version": response["served_by_version"],
                     "deliver_status": response["status"],
+                    "sent_wall_ms": effective_sent_ms,
+                    "receipt_wall_ms": now_wall_ms,
+                    "receipt_lag_ms": receipt_lag_ms,
+                    "exception_type": guard_exception_type,
                 },
             )
             return response
@@ -406,7 +504,12 @@ class FrontDoor:
     # Transport-agnostic dispatchers for call / health / probe / webhook
     # ------------------------------------------------------------------
     async def dispatch_call(
-        self, tool_name: str, arguments: dict[str, Any] | None = None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        sent_wall_ms: int | None = None,
+        receipt_wall_ms: int | None = None,
     ) -> dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}
         if tool_name == "describe":
@@ -416,7 +519,11 @@ class FrontDoor:
         if tool_name == "order_status":
             return await self.order_status(args)
         if tool_name == "deliver":
-            return await self.deliver(args)
+            return await self.deliver(
+                args,
+                sent_wall_ms=sent_wall_ms,
+                receipt_wall_ms=receipt_wall_ms,
+            )
         raise UnknownToolError(tool_name)
 
     async def handle_health(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:

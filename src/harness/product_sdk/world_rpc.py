@@ -164,7 +164,7 @@ class WorldRPC:
         mcp_url: str,
         app_token: str | None,
         allowed_tools: set[str] | frozenset[str] | list[str],
-        timeout_s: float = 30.0,
+        timeout_s: float = 15.0,
     ) -> None:
         self.mcp_url = mcp_url.strip()
         self._app_token = (app_token or "").strip() or None

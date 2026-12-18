@@ -19,21 +19,139 @@ from harness.world_client import DiscoveredWorldTools, WorldMCPClient
 logger = logging.getLogger(__name__)
 
 MAX_DISCOVERY_QUESTIONS = 60
+DEFAULT_DISCOVERY_CALL_CAP = 55
+DEFAULT_DISCOVERY_TIMEOUT_S = 900.0
+TARGET_DISCOVERY_QUESTIONS = 52
+MAX_DISCOVERY_ROUNDS = 4
+
+_DEFLECTION_RE = re.compile(
+    r"(?:what would you like to know|how can i help|ask me about|happy to help|what can i tell you|"
+    r"i look after our office customers|sunday evenings bring the most tickets|"
+    r"most tickets are skips,\s*pauses and address changes)",
+    re.IGNORECASE,
+)
+
+
+def load_question_bank(path: Path) -> list[dict[str, Any]]:
+    """Zero-dependency loader for simple list-of-mappings YAML question banks."""
+    items: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("- "):
+            if cur:
+                items.append(cur)
+            cur = {}
+            rest = line[2:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                cur[k.strip()] = _parse_yaml_scalar(v.strip())
+        elif ":" in line and cur is not None:
+            k, v = line.split(":", 1)
+            cur[k.strip()] = _parse_yaml_scalar(v.strip())
+    if cur:
+        items.append(cur)
+    return items
+
+
+def _parse_yaml_scalar(val: str) -> Any:
+    if not val:
+        return ""
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return val
+
+
+def _normalize_reply(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _is_greeting_or_background(reply: str) -> bool:
+    clean = (reply or "").strip()
+    if not clean or len(clean) < 25:
+        return True
+    return bool(_DEFLECTION_RE.search(clean)) and len(clean) < 160
+
+
+def _build_detail_followup(persona_id: str, topic: str, reply: str) -> str | None:
+    """Build ONE single-topic plain-business follow-up naming an exact detail from a novel reply."""
+    text = (reply or "").strip()
+    if not text:
+        return None
+
+    m_amt = re.search(r"(?:€|£|\$)\s?\d+(?:[.,]\d+)?|\b\d+\s*(?:euro|euros|eur|pound|pounds|dollar|dollars)\b", text, re.IGNORECASE)
+    if m_amt:
+        amt = m_amt.group(0).strip()
+        return f"For the exact {amt} amount you mentioned, does {amt} itself trigger that rule or only amounts strictly above {amt}?"[:195]
+
+    m_chan = re.search(
+        r"#([a-z0-9][a-z0-9_-]{1,32})|\b([a-z0-9][a-z0-9_-]{2,32})\s+channel\b|\bchannel\s+['\"`]?([a-z0-9][a-z0-9_-]{2,32})['\"`]?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_chan:
+        ch = (m_chan.group(1) or m_chan.group(2) or m_chan.group(3) or "").strip()
+        return f"When we post or request in the {ch} channel, what exact details should we include and what status should the ticket stay in?"[:195]
+
+    m_time = re.search(r"\b(\d{1,2}:\d{2}|\d+\s*(?:hours?|days?|weeks?))\b", text, re.IGNORECASE)
+    if m_time:
+        tm = m_time.group(1).strip()
+        return f"At the exact {tm} boundary you mentioned, does a request right on {tm} still count as in time or as late?"[:195]
+
+    if re.search(r"\bapprov", text, re.IGNORECASE):
+        return "If that approval is rejected, what exact reply and ticket status should we give the customer?"
+
+    if re.search(r"\b(merge|duplicate)\b", text, re.IGNORECASE):
+        return "When we merge a duplicate ticket, should we reply only on the original ticket and leave the duplicate closed with no reply?"
+
+    if re.search(r"\ballerg", text, re.IGNORECASE):
+        return "If a requested meal contains a customer's allergen, should we refuse the swap, escalate to a person, or suggest an alternative?"
+
+    if re.search(r"\boffice\b|\binvoice", text, re.IGNORECASE):
+        return "For office accounts on invoices, which team chat channel should we notify and what ticket status should we set?"
+
+    if re.search(r"\bpacking report\b|\breport\b", text, re.IGNORECASE):
+        return "For the weekly packing report, what exact counts or summary lines must be in the report text?"
+
+    return f"For {topic.replace('_', ' ')}, are there any exceptions, exact limits, or required ticket statuses we should know?"[:195]
 
 _MOLD_SYSTEM_PROMPT = """You are a senior software specification architect building a versioned Product Mold from client discovery evidence.
 
 RULES:
-1. Base EVERY rule strictly on the provided client request, policy documents, persona Q&A transcripts, and discovered world MCP tool schemas.
-2. Separate CONFIRMED FACTS (citing exact source: e.g. "policy:returns", "persona:tomas:Q3", "request_text") from DEFAULTS (anything ambiguous or unanswered, with explicit assumption, reason, and risk_if_wrong).
-3. Never invent tool names or field names not present in `world_tools.app_tools`.
-4. Enumerate EVERY SINGLE distinct rule/clause from `policy_docs` and `qa_transcript` as its OWN separate object inside `rules[]` (NEVER collapse or skip policy rules!). Capture exact arithmetic formulas, money units (e.g., integer cents vs decimal dollars), rounding, timezone/day-0 rules, inclusive vs exclusive thresholds (e.g., > 250 vs >= 250), approval channels (exact format without # if stated), escalation triggers, duplicate/idempotency rules, reply format/signature, and `pin_existing_entities` / `side_effect_order`.
+1. Base EVERY rule strictly on the provided client request, scenario instructions, policy documents, persona Q&A transcripts, and discovered world MCP tool schemas.
+2. Separate CONFIRMED FACTS (citing exact source: e.g. "policy:changes", "persona:declan:Q4", "request_text") from DEFAULTS (anything ambiguous or unanswered, with explicit assumption, reason, and risk_if_wrong). Note: policy documents can be OUT OF DATE — whenever a persona contradicts a policy doc, the persona's rule overrides the policy doc!
+3. Never invent tool names, status values, channels, or field names not present in `world_tools.app_tools` or discovery answers.
+4. Enumerate EVERY SINGLE distinct rule/clause from `scenario_instruction`, `policy_docs`, and `qa_transcript` as its OWN separate object inside `rules[]` (NEVER collapse or skip rules!). Capture:
+   - exact arithmetic formulas & money units (minor units / integer cents),
+   - timezone, cutoffs, deadlines, and day-0 rules,
+   - inclusive vs exclusive approval thresholds AND exact approval channel name (WITHOUT `#`). CRITICAL: NEVER invent `threshold_cents: 0` or channel `"teamchat"` unless discovery explicitly states ALL actions need approval! If no approval threshold was confirmed, set `approval.threshold_cents` to `null` and `approval.channel` to `null` (or the confirmed channel name if known).
+   - escalation/human handoff triggers and exact valid `helpdesk_set_status` enum values from `world_tools.app_tools`,
+   - duplicate/merge rules, special customer segments (e.g. office/corporate/VIP accounts),
+   - scheduled jobs mentioned in `scenario_instruction` or `world_tools` (e.g. `schedule.packing_report` -> `kitchen_file_packing_report`),
+   - reply format/signature, `pin_existing_entities`, and `side_effect_order`.
 5. Output ONLY a valid JSON object matching the exact schema requested. No markdown fences or prose."""
 
-_GAP_PLANNER_PROMPT = """You are planning targeted SINGLE-TOPIC follow-up discovery questions for simulated client personas.
-Each persona answers best when asked ONE short, focused topic per question (<= 220 chars, never combine multiple rules).
-Given the brief, policy documents, personas, already-asked Q&As, and discovered world tools, return ONLY JSON:
+_GAP_PLANNER_PROMPT = """You are planning targeted SINGLE-TOPIC discovery questions for simulated client team personas.
+Each persona ONLY knows their own operational domain and answers best when asked ONE short, concrete business question (<= 180 chars, never combine multiple topics).
+
+CRITICAL RULES:
+1. Match EVERY question to the specific persona's `display_name` and `role` (e.g. ask kitchen/ops about cutoffs, packing, reports, allergens, meal swaps; ask accounts about refunds, credits, approval limits, channels, invoices; ask office/account managers about office customers, office orders, special handling; ask customer care about replies, signatures, ticket statuses, duplicate tickets/merging, skips/pauses/cancels/address changes, escalations).
+2. NEVER ask business personas low-level software/API questions ("idempotency keys", "network timeouts", "webhook duplicates", "minor currency units", "JSON schemas"). Ask ONLY business rules, thresholds, exceptions, channels, cutoffs, workflows, reports, and edge cases!
+3. Policy pages often contain OUT-OF-DATE rules — explicitly verify each policy claim with the responsible persona.
+4. Inspect EVERY tool in `app_tools` (e.g., merge, address updates, subscription skip/pause/cancel/swap, refunds, credits, approvals, teamchat posts, scheduled reports, final_sale/gift_card flags) and ensure EVERY operational capability and brief topic has concrete rules clarified.
+5. Inspect `already_asked`, `under_explored_personas`, and `repeated_or_deflected_answers`:
+   - If a persona gave a generic greeting/deflection (e.g. "What would you like to know?") or repeated the same answer, DO NOT re-ask that same topic — pivot to DIFFERENT concrete business questions squarely inside their role!
+   - Never duplicate a question already asked.
+6. Return ONLY valid JSON:
 {"questions": [{"persona_id": "...", "topic": "...", "question": "..."}]}
-Focus on gaps not yet answered: money units, exact boundary behavior (e.g., exact threshold inclusive vs exclusive), approval rejection behavior, shipping/fee deductions, caps/prior refunds, escalation triggers, idempotency, webhook duplicates, follow-up customer replies, and reply style/signature. Return at most 18 questions; omit topics already clearly answered."""
+Return 12 to 18 focused questions in Round 1 (3-5 per persona), or 8 to 14 targeted follow-up questions in later rounds; return {"questions": []} ONLY when every persona's role, every brief topic, every policy page, and every tool capability is thoroughly covered."""
 
 
 @dataclass
@@ -71,12 +189,18 @@ def load_offline_discovery_bundle(
     }
     policy_docs: list[dict[str, Any]] = []
     qa: list[dict[str, Any]] = []
+    view_summary: dict[str, Any] = {}
+    practice_samples: dict[str, Any] = {}
     for line in conversations_jsonl.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         rec = json.loads(line)
         kind = rec.get("kind")
-        if kind == "policy_page":
+        if kind == "view" and isinstance(rec.get("view"), dict):
+            view_summary = rec["view"]
+        elif kind == "practice_samples" and isinstance(rec.get("practice_samples"), dict):
+            practice_samples = rec["practice_samples"]
+        elif kind == "policy_page":
             policy_docs.append(
                 {
                     "page_id": rec.get("page_id"),
@@ -99,8 +223,10 @@ def load_offline_discovery_bundle(
         request_text=request_text,
         virtual_now=virtual_now,
         world_tools=world_tools,
+        view_summary=view_summary,
         policy_docs=policy_docs,
         qa=qa,
+        practice_samples=practice_samples,
     )
 
 
@@ -115,9 +241,11 @@ async def run_live_discovery(
     client_name: str,
     request_text: str,
     virtual_now: str,
-    max_questions: int = MAX_DISCOVERY_QUESTIONS,
+    max_questions: int = DEFAULT_DISCOVERY_CALL_CAP,
+    question_bank_path: Path | None = None,
+    max_duration_s: float = DEFAULT_DISCOVERY_TIMEOUT_S,
 ) -> DiscoveryBundle:
-    """Run generic live discovery: view + dynamic policy/doc reads + 2-pass single-topic ask_person."""
+    """Run generic live discovery: view + policy_read + question-bank or multi-pass ask_person."""
     started_at = utc_now_iso()
     t0 = time.monotonic()
 
@@ -172,15 +300,23 @@ async def run_live_discovery(
     qa: list[dict[str, Any]] = []
     asked_pairs: set[tuple[str, str]] = set()
     has_ask = discovered.resolve_factory_tool("ask_person") is not None
+    # ONE shared counter for ALL ask_person calls (primary + follow-ups); hard cap at min(max_questions, 60)
+    call_cap = min(max(0, int(max_questions)), MAX_DISCOVERY_QUESTIONS)
+    total_ask_calls = 0
 
-    async def _ask(persona_id: str, question: str, source: str) -> None:
-        if not has_ask or len(qa) >= max_questions:
-            return
+    def _budget_ok() -> bool:
+        return has_ask and total_ask_calls < call_cap and (time.monotonic() - t0) < max_duration_s
+
+    async def _ask(persona_id: str, question: str, source: str) -> dict[str, Any] | None:
+        nonlocal total_ask_calls
+        if not _budget_ok():
+            return None
         q_clean = question.strip()[:500]
         key = (persona_id.strip().lower(), q_clean.lower())
         if not q_clean or key in asked_pairs:
-            return
+            return None
         asked_pairs.add(key)
+        total_ask_calls += 1
         try:
             ans = unwrap_world_response(
                 "ask_person",
@@ -190,51 +326,193 @@ async def run_live_discovery(
             rec = {"index": idx, "persona_id": persona_id, "source": source, "question": q_clean, "answer": ans}
             qa.append(rec)
             store.append_conversation_log(run_id, {"order_id": order_id, "kind": "ask_person", **rec})
+            return rec
         except Exception as exc:
             logger.warning("ask_person(%s) failed: %s", persona_id, exc)
+            return None
 
-    # Pass 1: suggested_questions per persona
-    for p in personas:
-        pid = str(p["id"])
-        for sq in p.get("suggested_questions") or []:
-            if isinstance(sq, str):
-                await _ask(pid, sq, "suggested_question")
+    def _extract_reply_text(ans: Any) -> str:
+        if isinstance(ans, dict):
+            return str(ans.get("reply") or ans.get("answer") or ans.get("text") or "").strip()
+        return str(ans or "").strip()
 
-    # Pass 2: LLM-planned single-topic gap questions (within remaining budget)
-    remaining = max_questions - len(qa)
-    if has_ask and personas and remaining > 0:
-        try:
+    valid_pids = {str(p["id"]) for p in personas}
+    seen_substantive: dict[str, set[str]] = {str(p["id"]): set() for p in personas}
+    rounds_completed = 0
+    followups_asked = 0
+
+    if question_bank_path is not None and question_bank_path.exists():
+        # A2: Priority-ordered question bank with ONE single-topic follow-up on novel substantive replies
+        bank = load_question_bank(question_bank_path)
+        seen_replies: set[str] = set()
+        asked_topics: set[tuple[str, str]] = set()
+        for entry in bank:
+            if not _budget_ok():
+                break
+            pid = str(entry.get("persona") or entry.get("persona_id") or "").strip()
+            topic = str(entry.get("topic") or "general").strip()
+            q = str(entry.get("question") or "").strip()
+            allow_followup = entry.get("allow_followup", True) is not False
+            if not pid or not q or (valid_pids and pid not in valid_pids):
+                continue
+            topic_key = (pid.lower(), topic.lower())
+            if topic_key in asked_topics:
+                continue
+            asked_topics.add(topic_key)
+
+            rec = await _ask(pid, q, f"bank:{topic}")
+            if rec is None:
+                continue
+            rep = _extract_reply_text(rec.get("answer"))
+            norm = _normalize_reply(rep)
+            is_repeat = bool(norm and norm in seen_replies)
+            is_bg = _is_greeting_or_background(rep)
+            if norm:
+                seen_replies.add(norm)
+            if not is_repeat and not is_bg:
+                seen_substantive.setdefault(pid, set()).add(norm)
+                # Novel substantive reply -> ask ONE single-topic follow-up on the exact detail it names
+                if allow_followup and _budget_ok():
+                    fu_q = _build_detail_followup(pid, topic, rep)
+                    if fu_q:
+                        fu_rec = await _ask(pid, fu_q, f"followup:{topic}")
+                        if fu_rec is not None:
+                            followups_asked += 1
+                            fu_rep = _extract_reply_text(fu_rec.get("answer"))
+                            fu_norm = _normalize_reply(fu_rep)
+                            if fu_norm and fu_norm not in seen_replies and not _is_greeting_or_background(fu_rep):
+                                seen_substantive.setdefault(pid, set()).add(fu_norm)
+                            if fu_norm:
+                                seen_replies.add(fu_norm)
+                            # Addendum #3: if follow-up repeats an earlier reply, never retry; move on
+        rounds_completed = 1
+    else:
+        # Pass 1: suggested_questions per persona
+        for p in personas:
+            pid = str(p["id"])
+            for sq in p.get("suggested_questions") or []:
+                if isinstance(sq, str):
+                    await _ask(pid, sq, "suggested_question")
+
+        compact_app_tools = [
+            {
+                "name": t.get("name"),
+                "desc": str(t.get("description") or "")[:160],
+                "required": (t.get("inputSchema") or {}).get("required") or [],
+                "enums": {
+                    k: v["enum"]
+                    for k, v in ((t.get("inputSchema") or {}).get("properties") or {}).items()
+                    if isinstance(v, dict) and v.get("enum")
+                },
+            }
+            for t in (discovered.app_tools or [])
+            if isinstance(t, dict)
+        ]
+        scenario_instruction = ""
+        if isinstance(view_raw, dict):
+            scen = view_raw.get("scenario")
+            if isinstance(scen, dict):
+                scenario_instruction = str(scen.get("instruction_md") or "")[:2400]
+
+        for rec in qa:
+            rep = _extract_reply_text(rec.get("answer"))
+            if rep and not _is_greeting_or_background(rep):
+                seen_substantive.setdefault(str(rec["persona_id"]), set()).add(_normalize_reply(rep))
+
+        # Pass 2..5: Multi-pass adaptive LLM gap planning (within call_cap & max_duration_s)
+        effective_cap = min(call_cap, TARGET_DISCOVERY_QUESTIONS) if call_cap > TARGET_DISCOVERY_QUESTIONS else call_cap
+        consecutive_zero_novel = 0
+
+        for round_idx in range(1, MAX_DISCOVERY_ROUNDS + 1):
+            remaining = effective_cap - total_ask_calls
+            if not _budget_ok() or not personas or remaining <= 0:
+                break
+
+            per_persona_stats: list[dict[str, Any]] = []
+            for p in personas:
+                pid = str(p["id"])
+                p_qas = [x for x in qa if str(x.get("persona_id")) == pid]
+                distinct_sub = len(seen_substantive.get(pid, set()))
+                deflections = sum(1 for x in p_qas if _is_greeting_or_background(_extract_reply_text(x.get("answer"))))
+                per_persona_stats.append(
+                    {
+                        "id": pid,
+                        "display_name": p.get("display_name") or p.get("name"),
+                        "role": p.get("role"),
+                        "questions_asked": len(p_qas),
+                        "distinct_substantive_answers": distinct_sub,
+                        "deflections": deflections,
+                        "needs_more_exploration": distinct_sub < 2,
+                    }
+                )
+
+            round_limit = min(remaining, 18 if round_idx == 1 else 14)
             planner_input = {
+                "round": round_idx,
+                "max_rounds": MAX_DISCOVERY_ROUNDS,
+                "questions_budget_remaining": remaining,
+                "target_questions_this_round": round_limit,
                 "client_name": client_name,
                 "request_text": request_text,
-                "personas": [
-                    {"id": p.get("id"), "name": p.get("display_name") or p.get("name"), "role": p.get("role")}
-                    for p in personas
-                ],
+                "scenario_instruction": scenario_instruction,
+                "personas": per_persona_stats,
                 "policy_docs": policy_docs,
-                "already_asked": [{"persona_id": x["persona_id"], "question": x["question"], "answer": x["answer"]} for x in qa],
-                "app_tool_names": discovered.app_tool_names,
+                "app_tools": compact_app_tools,
+                "already_asked": [
+                    {
+                        "persona_id": x["persona_id"],
+                        "question": x["question"],
+                        "answer": _extract_reply_text(x["answer"])[:350],
+                    }
+                    for x in qa
+                ],
             }
-            planned, _ = await gateway.complete_json(
-                role="planner",
-                system_prompt=_GAP_PLANNER_PROMPT,
-                user_prompt=json.dumps(planner_input, ensure_ascii=False)[:18000],
-                run_id=run_id,
-                order_id=order_id,
-                stage="discovery_gap_plan",
-                harness="builtin-coder",
-                max_tokens=2048,
-            )
-            valid_pids = {str(p["id"]) for p in personas}
-            for item in (planned.get("questions") or [])[: min(remaining, 18)]:
-                if not isinstance(item, dict):
-                    continue
+            try:
+                planned, _ = await gateway.complete_json(
+                    role="planner",
+                    system_prompt=_GAP_PLANNER_PROMPT,
+                    user_prompt=json.dumps(planner_input, ensure_ascii=False)[:28000],
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=f"discovery_gap_plan_r{round_idx}",
+                    harness="builtin-coder",
+                    max_tokens=4096,
+                )
+            except Exception as exc:
+                logger.warning("Discovery gap planner round %d failed: %s", round_idx, exc)
+                break
+
+            planned_qs = planned.get("questions") if isinstance(planned, dict) else []
+            if not isinstance(planned_qs, list) or not planned_qs:
+                break
+
+            rounds_completed += 1
+            asked_before = total_ask_calls
+            novel_this_round = 0
+
+            for item in planned_qs[:round_limit]:
+                if not isinstance(item, dict) or total_ask_calls >= effective_cap or not _budget_ok():
+                    break
                 pid = str(item.get("persona_id") or "").strip()
                 q = str(item.get("question") or "").strip()
-                if pid in valid_pids and q:
-                    await _ask(pid, q, f"gap:{item.get('topic', 'general')}")
-        except Exception as exc:
-            logger.warning("Discovery gap planner failed (continuing with Pass 1): %s", exc)
+                if pid not in valid_pids or not q:
+                    continue
+                rec = await _ask(pid, q, f"gap_r{round_idx}:{item.get('topic', 'general')}")
+                if rec is not None:
+                    rep = _extract_reply_text(rec.get("answer"))
+                    norm = _normalize_reply(rep)
+                    if rep and not _is_greeting_or_background(rep) and norm not in seen_substantive.setdefault(pid, set()):
+                        seen_substantive[pid].add(norm)
+                        novel_this_round += 1
+
+            if total_ask_calls == asked_before:
+                break
+            if novel_this_round == 0:
+                consecutive_zero_novel += 1
+                if consecutive_zero_novel >= 2:
+                    break
+            else:
+                consecutive_zero_novel = 0
 
     wt_summary = discovered.summary_for_log()
     store.append_conversation_log(
@@ -258,6 +536,12 @@ async def run_live_discovery(
             "policy_doc_count": len(policy_docs),
             "persona_count": len(personas),
             "questions_asked": len(qa),
+            "total_ask_calls": total_ask_calls,
+            "call_cap": call_cap,
+            "followups_asked": followups_asked,
+            "question_bank": str(question_bank_path) if question_bank_path else None,
+            "rounds_completed": rounds_completed,
+            "distinct_substantive_answers": sum(len(v) for v in seen_substantive.values()),
             "app_tool_count": len(discovered.app_tool_names),
         },
     )
@@ -303,12 +587,19 @@ async def synthesize_mold(
         for t in (bundle.world_tools.get("app_tools") or [])
     ]
 
+    scenario_instruction = ""
+    if isinstance(bundle.view_summary, dict):
+        scen = bundle.view_summary.get("scenario")
+        if isinstance(scen, dict):
+            scenario_instruction = str(scen.get("instruction_md") or "")[:3000]
+
     prompt_payload: dict[str, Any] = {
         "product_id": product_id,
         "version": version,
         "client_name": bundle.client_name,
         "virtual_now": bundle.virtual_now,
         "request_text": bundle.request_text,
+        "scenario_instruction": scenario_instruction,
         "policy_docs": bundle.policy_docs,
         "qa_transcript": bundle.qa,
         "practice_samples": bundle.practice_samples,
@@ -370,7 +661,7 @@ async def synthesize_mold(
     mold, _ = await gateway.complete_json(
         role="planner",
         system_prompt=_MOLD_SYSTEM_PROMPT,
-        user_prompt=json.dumps(prompt_payload, ensure_ascii=False)[:32000],
+        user_prompt=json.dumps(prompt_payload, ensure_ascii=False)[:48000],
         run_id=bundle.run_id,
         order_id=bundle.order_id,
         stage=f"mold_synthesis_{version}",
@@ -415,6 +706,44 @@ async def synthesize_mold(
                 "pin_existing_entities": bool(mold["pin_existing_entities"]),
             },
         )
+    return mold
+
+
+def build_fallback_mold(
+    *,
+    bundle: DiscoveryBundle,
+    product_id: str,
+    version: str,
+    previous_mold: dict[str, Any] | None = None,
+    change_request_text: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic zero-LLM Mold used when LLM synthesis is skipped or unavailable."""
+    base = dict(previous_mold) if isinstance(previous_mold, dict) else {}
+    mold: dict[str, Any] = {
+        "schema_version": "1.0",
+        "product_id": product_id,
+        "version": version,
+        "client_name": bundle.client_name,
+        "virtual_now": bundle.virtual_now,
+        "money_unit": base.get("money_unit", "minor_units"),
+        "timezone": base.get("timezone", "UTC"),
+        "pin_existing_entities": bool(base.get("pin_existing_entities", True)),
+        "side_effect_order": list(base.get("side_effect_order") or ["money", "auxiliary", "reply", "status"]),
+        "approval": dict(base.get("approval") or {"channel": None, "threshold_cents": None, "threshold_inclusive_no_approval": True, "rejected_action": "hand_to_person"}),
+        "reply_style": dict(base.get("reply_style") or {"signature": "", "cite_rules": False, "tone": "concise"}),
+        "event_kinds": dict(base.get("event_kinds") or {"deliver": ["ticket.created"], "webhooks": ["approval.decided", "refund.settled"]}),
+        "confirmed_facts": list(base.get("confirmed_facts") or []),
+        "defaults": list(base.get("defaults") or []),
+        "rules": list(base.get("rules") or []),
+        "worked_examples": list(base.get("worked_examples") or []),
+        "change_diff": [change_request_text] if change_request_text else [],
+        "world_tools": {
+            "app_tool_names": list(bundle.world_tools.get("app_tool_names") or []),
+            "app_tools": list(bundle.world_tools.get("app_tools") or []),
+        },
+    }
+    if bundle.practice_samples:
+        mold["practice_samples"] = bundle.practice_samples
     return mold
 
 

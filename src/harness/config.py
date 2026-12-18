@@ -12,12 +12,11 @@ HARNESS_NAME = "trp2-w2-harness"
 HARNESS_VERSION = "0.1.0"
 REGISTERED_HARNESSES: tuple[str, ...] = ("deterministic-scaffolder", "builtin-coder")
 DEFAULT_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
+    "openai/gpt-4.1-mini",
+    "google/gemini-2.5-flash",
     "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3-flash-preview",
     "openai/gpt-oss-120b",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "gemini-3.5-flash-lite",
 )
 DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay"
 
@@ -81,6 +80,8 @@ class HarnessConfig:
     poll_wait_s: int = DEFAULT_POLL_WAIT_S
     poll_concurrency: int = 1
     hold_before_complete: bool = False
+    discovery_only: bool = False
+    question_bank_path: Path | None = None
     name: str = HARNESS_NAME
     version: str = HARNESS_VERSION
     repo_url: str | None = None
@@ -109,6 +110,8 @@ class HarnessConfig:
             self.logs_dir = self.data_dir / "logs"
         else:
             self.logs_dir = Path(self.logs_dir)
+        if self.question_bank_path is not None:
+            self.question_bank_path = Path(self.question_bank_path)
         self.validate()
 
     def validate(self) -> None:

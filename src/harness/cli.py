@@ -98,6 +98,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow non-Friday dev GitHub publish smoke test before Fri 09:00 EAT.",
     )
+    parser.add_argument(
+        "--discovery-only",
+        action="store_true",
+        help="Run discovery, practice probe, Mold, and zero-money safe fallback without LLM builder or Examiner.",
+    )
+    parser.add_argument(
+        "--question-bank",
+        type=Path,
+        default=None,
+        help="Optional path to prioritized YAML question bank for discovery (e.g. src/harness/larkspur_questions.yaml).",
+    )
     return parser
 
 
@@ -112,6 +123,8 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[HarnessConfig, str,
         poll_wait_s=args.poll_wait_s,
         poll_concurrency=args.poll_concurrency,
         hold_before_complete=bool(args.hold_before_complete),
+        discovery_only=bool(args.discovery_only),
+        question_bank_path=args.question_bank,
     )
     return config, args.log_level, bool(args.enable_llm_extractor)
 

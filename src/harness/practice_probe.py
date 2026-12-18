@@ -6,6 +6,7 @@ the Mold (`mold["practice_samples"]`) so the builder never guesses nested respon
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -175,7 +176,8 @@ def _build_probe_args(tool_schema: dict[str, Any], id_bucket: dict[str, list[str
             minimum = int(prop_spec.get("minimum", 1))
             args[field_name] = max(minimum, 90 if "day" in fl else 10)
         elif fl in ("query", "q", "search", "keyword"):
-            args[field_name] = ""
+            min_len = int(prop_spec.get("minLength", 0) or 0)
+            args[field_name] = "a" if min_len >= 1 else ""
         elif fl == "email" and id_bucket.get("email"):
             args[field_name] = id_bucket["email"][0]
         elif prop_spec.get("enum"):
@@ -266,26 +268,38 @@ async def run_practice_probe(
             args = _build_probe_args(t, id_bucket)
             if args is None:
                 continue
-            try:
-                # CRITICAL: ALWAYS call via factory_token (practice copy ONLY, NEVER app_token!)
-                raw = await world_client.call_exact_factory_tool(name, args)
-                unwrapped = unwrap_world_response(name, raw)
-                _harvest_sample_ids(unwrapped, id_bucket)
-                id_bucket = _dedupe_bucket(id_bucket)
-                samples[name] = {
-                    "ok": True,
-                    "arguments": redact_data(args),
-                    "response_sample": _truncate_sample(redact_data(unwrapped)),
-                }
-                if name not in probed_tools:
-                    probed_tools.append(name)
-                progress = True
-            except Exception as exc:
-                samples[name] = {
-                    "ok": False,
-                    "arguments": redact_data(args),
-                    "error": redact_string(str(exc))[:200],
-                }
+            # For search tools requiring a non-empty query, try a few generic 1-char queries if first yields no IDs
+            schema_props = ((t.get("inputSchema") or {}).get("properties") or {})
+            query_key = next((k for k in ("query", "q", "search", "keyword") if k in args and k in schema_props), None)
+            attempts: list[dict[str, Any]] = [args]
+            if query_key and args.get(query_key) == "a":
+                attempts = [{**args, query_key: qv} for qv in ("1", "a", "0", "o")]
+
+            for try_args in attempts:
+                try:
+                    # CRITICAL: ALWAYS call via factory_token (practice copy ONLY, NEVER app_token!)
+                    raw = await world_client.call_exact_factory_tool(name, try_args)
+                    unwrapped = unwrap_world_response(name, raw)
+                    before_keys = sum(len(v) for v in id_bucket.values())
+                    _harvest_sample_ids(unwrapped, id_bucket)
+                    id_bucket = _dedupe_bucket(id_bucket)
+                    after_keys = sum(len(v) for v in id_bucket.values())
+                    samples[name] = {
+                        "ok": True,
+                        "arguments": redact_data(try_args),
+                        "response_sample": _truncate_sample(redact_data(unwrapped)),
+                    }
+                    if name not in probed_tools:
+                        probed_tools.append(name)
+                    progress = True
+                    if after_keys > before_keys or not query_key:
+                        break
+                except Exception as exc:
+                    samples[name] = {
+                        "ok": False,
+                        "arguments": redact_data(try_args),
+                        "error": redact_string(str(exc))[:200],
+                    }
         if not progress:
             break
 
@@ -297,7 +311,20 @@ async def run_practice_probe(
             logger.warning("practice_reset after practice_probe failed (non-fatal): %s", exc)
 
     ok_samples = {k: v for k, v in samples.items() if v.get("ok")}
+    result_payload = {
+        "run_id": run_id,
+        "order_id": order_id,
+        "read_only_tools_checked": [str(t.get("name")) for t in ordered_tools],
+        "harvested_id_keys": sorted(id_bucket.keys()),
+        "samples": samples,
+    }
     if store is not None:
+        try:
+            out_path = store.logs_dir / f"practice-samples-{run_id}.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(result_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
         store.append_ledger_log(
             run_id=run_id,
             order_id=order_id,
@@ -313,7 +340,4 @@ async def run_practice_probe(
                 "harvested_id_keys": sorted(id_bucket.keys()),
             },
         )
-    return {
-        "read_only_tools_checked": [str(t.get("name")) for t in ordered_tools],
-        "samples": samples,
-    }
+    return result_payload

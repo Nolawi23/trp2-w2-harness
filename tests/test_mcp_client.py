@@ -16,10 +16,10 @@ from harness.mcp_client import (
 
 
 def test_default_timeout_prevents_5s_read_timeout() -> None:
-    assert DEFAULT_MCP_TIMEOUT.connect == 10.0
-    assert DEFAULT_MCP_TIMEOUT.read == 40.0
-    assert DEFAULT_MCP_TIMEOUT.write == 10.0
-    assert DEFAULT_MCP_TIMEOUT.pool == 10.0
+    assert DEFAULT_MCP_TIMEOUT.connect == 20.0
+    assert DEFAULT_MCP_TIMEOUT.read == 45.0
+    assert DEFAULT_MCP_TIMEOUT.write == 15.0
+    assert DEFAULT_MCP_TIMEOUT.pool == 15.0
 
 
 def test_parse_sse_jsonrpc_messages_multiline_and_comments() -> None:

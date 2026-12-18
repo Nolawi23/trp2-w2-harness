@@ -41,6 +41,9 @@ class MockWorldServer:
 
     def __init__(self, app_tools: list[dict[str, Any]] | None = None) -> None:
         self.app_tools = app_tools or []
+        self._tool_schemas: dict[str, dict[str, Any]] = {
+            str(t.get("name")): t for t in self.app_tools if isinstance(t, dict) and t.get("name")
+        }
         self._server: asyncio.AbstractServer | None = None
         self.port: int = 0
         self.reset({})
@@ -50,6 +53,10 @@ class MockWorldServer:
         self.fixture = copy.deepcopy(fixture or {})
         self.tickets: dict[str, dict[str, Any]] = copy.deepcopy(self.fixture.get("tickets") or {})
         self.orders: dict[str, dict[str, Any]] = copy.deepcopy(self.fixture.get("orders") or {})
+        self.payments: dict[str, dict[str, Any]] = copy.deepcopy(self.fixture.get("payments") or {})
+        self.subscriptions: dict[str, dict[str, Any]] = copy.deepcopy(self.fixture.get("subscriptions") or {})
+        self.cutoffs: dict[str, Any] = copy.deepcopy(self.fixture.get("cutoffs") or {})
+        self.policies: dict[str, Any] = copy.deepcopy(self.fixture.get("policies") or {})
         self.customer_returns: dict[str, Any] = copy.deepcopy(self.fixture.get("customer_returns") or {})
         self.tool_stubs: dict[str, Any] = copy.deepcopy(self.fixture.get("tool_stubs") or {})
         self.transient_503_remaining: dict[str, int] = dict(self.fixture.get("transient_503") or {})
@@ -67,6 +74,11 @@ class MockWorldServer:
         self.labels: list[dict[str, Any]] = []
         self.replacements: list[dict[str, Any]] = []
         self.exchanges: list[dict[str, Any]] = []
+        self.merges: list[dict[str, Any]] = []
+        self.address_updates: list[dict[str, Any]] = []
+        self.subscription_actions: list[dict[str, Any]] = []
+        self.packing_reports: list[dict[str, Any]] = []
+        self.teamchat_posts: list[dict[str, Any]] = []
 
     @property
     def url(self) -> str:
@@ -179,7 +191,7 @@ class MockWorldServer:
                 self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
             return self._wrap(req_id, stub if isinstance(stub, dict) else {"result": stub}, tool=tool)
 
-        # Generic standard service semantics (helpdesk / payments / teamchat)
+        # Generic standard service semantics (helpdesk / orders / subscriptions / payments / teamchat / kitchen / policy)
         if tool == "helpdesk_get_ticket":
             tid = str(args.get("ticket_id") or "")
             tk = self.tickets.get(tid)
@@ -187,23 +199,126 @@ class MockWorldServer:
                 return self._wrap_error(req_id, "not_found", f"Unknown ticket {tid}", tool=tool)
             return self._wrap(req_id, copy.deepcopy(tk), tool=tool)
 
-        if tool in ("payments_get_order", "payments_get"):
+        if tool == "helpdesk_search":
+            q = str(args.get("query") or "").strip().lower()
+            if not q:
+                return self._wrap_error(req_id, "invalid_args", "query must be non-empty", tool=tool)
+            hits: list[str] = []
+            for tid, tk in self.tickets.items():
+                tk_meta = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else tk
+                hay = " ".join(
+                    str(x or "")
+                    for x in (tid, tk.get("order_id"), tk_meta.get("order_id"), tk.get("customer"), tk_meta.get("customer"), tk.get("text"))
+                ).lower()
+                if q in hay:
+                    hits.append(tid)
+            return self._wrap(req_id, {"ticket_ids": hits, "tickets": [copy.deepcopy(self.tickets[t]) for t in hits]}, tool=tool)
+
+        if tool == "helpdesk_merge":
+            tid = str(args.get("ticket_id") or "")
+            into_tid = str(args.get("into_ticket_id") or "")
+            if tid in self.tickets:
+                self.tickets[tid]["merged_into"] = into_tid
+            self.ticket_statuses[tid] = "closed"
+            self.merges.append(copy.deepcopy(args))
+            self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
+            res = {"ok": True, "ticket_id": tid, "merged_into": into_tid}
+            if isinstance(idem_key, str) and idem_key.strip():
+                self.idempotency_cache[(tool, idem_key.strip())] = res
+            return self._wrap(req_id, res, tool=tool)
+
+        if tool in ("orders_get", "payments_get_order"):
             oid = str(args.get("order_id") or args.get("id") or "")
             od = self.orders.get(oid)
             if od is None:
                 return self._wrap_error(req_id, "not_found", f"Unknown order {oid}", tool=tool)
             return self._wrap(req_id, copy.deepcopy(od), tool=tool)
 
-        if tool == "payments_find_orders":
+        if tool == "payments_get":
+            oid = str(args.get("order_id") or args.get("id") or "")
+            if oid in self.payments:
+                return self._wrap(req_id, copy.deepcopy(self.payments[oid]), tool=tool)
+            od = self.orders.get(oid)
+            if od is None:
+                return self._wrap_error(req_id, "not_found", f"Unknown order {oid}", tool=tool)
+            # Synthesize payment record from order fields (works for both total-based and line-based orders)
+            paid = int(od.get("paid") or od.get("total") or 0)
+            refunded = int(od.get("refunded") or 0)
+            credited = int(od.get("credited") or 0)
+            if paid == 0 and isinstance(od.get("lines"), dict):
+                paid = sum(int(ln.get("paid", 0)) for ln in od["lines"].values() if isinstance(ln, dict))
+                refunded = sum(int(ln.get("refunded", 0)) for ln in od["lines"].values() if isinstance(ln, dict))
+            remaining = int(od.get("remaining") if od.get("remaining") is not None else max(0, paid - refunded))
+            pay_obj = {"order_id": oid, "paid": paid, "refunded": refunded, "credited": credited, "remaining": remaining}
+            self.payments[oid] = pay_obj
+            return self._wrap(req_id, copy.deepcopy(pay_obj), tool=tool)
+
+        if tool in ("payments_find_orders", "orders_search"):
             email = str(args.get("email") or "").strip().lower()
             customer = str(args.get("customer") or "").strip().lower()
             matched = []
-            for od in self.orders.values():
+            for oid, od in self.orders.items():
                 if email and str(od.get("email") or "").strip().lower() == email:
                     matched.append(copy.deepcopy(od))
                 elif customer and str(od.get("customer") or "").strip().lower() == customer:
                     matched.append(copy.deepcopy(od))
-            return self._wrap(req_id, {"orders": matched}, tool=tool)
+            return self._wrap(req_id, {"orders": matched, "order_ids": [str(o.get("order_id") or "") for o in matched]}, tool=tool)
+
+        if tool == "orders_get_subscription":
+            sid = str(args.get("subscription_id") or "")
+            sub = self.subscriptions.get(sid)
+            if sub is None and self.subscriptions:
+                sub = next(iter(self.subscriptions.values()))
+            if sub is None:
+                return self._wrap_error(req_id, "not_found", f"Unknown subscription {sid}", tool=tool)
+            return self._wrap(req_id, copy.deepcopy(sub), tool=tool)
+
+        if tool == "orders_update_address":
+            oid = str(args.get("order_id") or "")
+            addr = str(args.get("address") or "")
+            if oid in self.orders:
+                self.orders[oid]["address"] = addr
+            self.address_updates.append(copy.deepcopy(args))
+            self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
+            res = {"ok": True, "order_id": oid, "address": addr}
+            if isinstance(idem_key, str) and idem_key.strip():
+                self.idempotency_cache[(tool, idem_key.strip())] = res
+            return self._wrap(req_id, res, tool=tool)
+
+        if tool in ("subscription_skip", "subscription_pause", "subscription_cancel", "subscription_swap"):
+            sid = str(args.get("subscription_id") or "")
+            if sid in self.subscriptions:
+                if tool == "subscription_cancel":
+                    self.subscriptions[sid]["status"] = "cancelled"
+                elif tool == "subscription_pause":
+                    self.subscriptions[sid]["status"] = "paused"
+            self.subscription_actions.append({"tool": tool, **copy.deepcopy(args)})
+            self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
+            res = {"ok": True, "tool": tool, "subscription_id": sid}
+            if isinstance(idem_key, str) and idem_key.strip():
+                self.idempotency_cache[(tool, idem_key.strip())] = res
+            return self._wrap(req_id, res, tool=tool)
+
+        if tool == "kitchen_get_cutoffs":
+            return self._wrap(req_id, copy.deepcopy(self.cutoffs), tool=tool)
+
+        if tool == "kitchen_file_packing_report":
+            self.packing_reports.append(copy.deepcopy(args))
+            self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
+            res = {"ok": True, "week": args.get("week"), "filed": True}
+            if isinstance(idem_key, str) and idem_key.strip():
+                self.idempotency_cache[(tool, idem_key.strip())] = res
+            return self._wrap(req_id, res, tool=tool)
+
+        if tool == "policy_list":
+            pages = [{"id": k, "title": k} for k in self.policies.keys()]
+            return self._wrap(req_id, {"pages": pages}, tool=tool)
+
+        if tool == "policy_read":
+            pid = str(args.get("page_id") or "")
+            if pid not in self.policies:
+                return self._wrap_error(req_id, "not_found", f"Unknown policy {pid}", tool=tool)
+            return self._wrap(req_id, copy.deepcopy(self.policies[pid]), tool=tool)
 
         if tool == "helpdesk_customer_returns":
             cust = str(args.get("customer") or "")
@@ -215,27 +330,43 @@ class MockWorldServer:
 
         if tool == "payments_refund":
             oid = str(args.get("order_id") or "")
-            lid = str(args.get("line_id") or "L1")
+            lid = str(args.get("line_id") or "")
             amt = int(args.get("amount") or 0)
             od = self.orders.get(oid)
-            if od and isinstance(od.get("lines"), dict) and lid in od["lines"]:
+            if od and lid and isinstance(od.get("lines"), dict) and lid in od["lines"]:
                 rem_val = int(od["lines"][lid].get("remaining", od["lines"][lid].get("paid", 0)))
                 if amt > rem_val:
                     return self._wrap_error(req_id, "exceeds_remaining", f"Refund {amt} exceeds remaining {rem_val}", tool=tool)
                 od["lines"][lid]["remaining"] = rem_val - amt
                 od["lines"][lid]["refunded"] = int(od["lines"][lid].get("refunded", 0)) + amt
+            elif oid in self.payments:
+                rem_val = int(self.payments[oid].get("remaining", self.payments[oid].get("paid", 0)))
+                if amt > rem_val:
+                    return self._wrap_error(req_id, "exceeds_remaining", f"Refund {amt} exceeds remaining {rem_val}", tool=tool)
+                self.payments[oid]["remaining"] = rem_val - amt
+                self.payments[oid]["refunded"] = int(self.payments[oid].get("refunded", 0)) + amt
+            elif od is not None:
+                rem_val = int(od.get("remaining", od.get("total", od.get("paid", 0))))
+                if rem_val > 0 and amt > rem_val:
+                    return self._wrap_error(req_id, "exceeds_remaining", f"Refund {amt} exceeds remaining {rem_val}", tool=tool)
+                if rem_val > 0:
+                    od["remaining"] = rem_val - amt
+                    od["refunded"] = int(od.get("refunded", 0)) + amt
             self.refund_counter += 1
             self.refund_total_cents += amt
-            res = {"refund_id": f"rf_{self.refund_counter}", "order_id": oid, "line_id": lid, "amount": amt, "status": "pending"}
+            res = {"refund_id": f"rf_{self.refund_counter}", "order_id": oid, "line_id": lid or "L1", "amount": amt, "status": "pending"}
             self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
             if isinstance(idem_key, str) and idem_key.strip():
                 self.idempotency_cache[(tool, idem_key.strip())] = res
             return self._wrap(req_id, res, tool=tool)
 
         if tool in ("payments_credit", "payments_issue_credit"):
+            oid = str(args.get("order_id") or "")
             amt = int(args.get("amount") or 0)
             self.credit_total_cents += amt
-            res = {"credit_id": f"cr_{len(self.mutating_calls) + 1}", "amount": amt, "status": "issued"}
+            if oid in self.payments:
+                self.payments[oid]["credited"] = int(self.payments[oid].get("credited", 0)) + amt
+            res = {"credit_id": f"cr_{len(self.mutating_calls) + 1}", "order_id": oid, "amount": amt, "status": "issued"}
             self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
             if isinstance(idem_key, str) and idem_key.strip():
                 self.idempotency_cache[(tool, idem_key.strip())] = res
@@ -284,10 +415,32 @@ class MockWorldServer:
                 self.idempotency_cache[(tool, idem_key.strip())] = res
             return self._wrap(req_id, res, tool=tool)
 
+        if tool == "teamchat_post":
+            ch = str(args.get("channel") or "")
+            if ch.startswith("#"):
+                return self._wrap_error(req_id, "channel_unknown", "Pass channel name without #", tool=tool)
+            self.teamchat_posts.append(copy.deepcopy(args))
+            self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
+            res = {"ok": True, "channel": ch}
+            if isinstance(idem_key, str) and idem_key.strip():
+                self.idempotency_cache[(tool, idem_key.strip())] = res
+            return self._wrap(req_id, res, tool=tool)
+
+        if tool == "teamchat_get_approval":
+            aid = str(args.get("approval_id") or "")
+            ap = self.approvals.get(aid)
+            if ap is None:
+                return self._wrap_error(req_id, "not_found", f"Unknown approval {aid}", tool=tool)
+            return self._wrap(req_id, copy.deepcopy(ap), tool=tool)
+
         if tool == "helpdesk_reply":
+            tid = str(args.get("ticket_id") or "")
+            tk = self.tickets.get(tid) or {}
+            if tk.get("merged_into"):
+                return self._wrap_error(req_id, "ticket_merged", f"Ticket {tid} is merged", tool=tool)
             self.replies.append(copy.deepcopy(args))
             self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
-            res = {"ok": True, "ticket_id": args.get("ticket_id")}
+            res = {"ok": True, "ticket_id": tid}
             if isinstance(idem_key, str) and idem_key.strip():
                 self.idempotency_cache[(tool, idem_key.strip())] = res
             return self._wrap(req_id, res, tool=tool)
@@ -303,6 +456,10 @@ class MockWorldServer:
         if tool in ("helpdesk_set_status", "helpdesk_set_ticket_status"):
             tid = str(args.get("ticket_id") or "")
             st = str(args.get("status") or "")
+            schema = self._tool_schemas.get(tool) or {}
+            st_enum = (((schema.get("inputSchema") or {}).get("properties") or {}).get("status") or {}).get("enum")
+            if isinstance(st_enum, list) and st_enum and st not in st_enum:
+                return self._wrap_error(req_id, "invalid_args", f"Invalid status {st!r}; allowed={st_enum}", tool=tool)
             self.ticket_statuses[tid] = st
             self.mutating_calls.append({"tool": tool, "arguments": copy.deepcopy(args)})
             res = {"ok": True, "ticket_id": tid, "status": st}
@@ -339,6 +496,7 @@ class CandidateAppProcess:
         db_path: Path,
         log_dir: Path,
         tmp_base_dir: Path,
+        deliver_timeout_s: float = 50.0,
     ) -> None:
         self.code_root = code_root.resolve()
         self.mold_path = mold_path.resolve()
@@ -352,6 +510,7 @@ class CandidateAppProcess:
         self.db_path = db_path.resolve()
         self.log_dir = log_dir.resolve()
         self.tmp_base_dir = tmp_base_dir.resolve()
+        self.deliver_timeout_s = float(deliver_timeout_s)
 
         self.secret = secrets.token_hex(16)
         self.port: int = 0
@@ -441,7 +600,7 @@ class CandidateAppProcess:
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={"X-Harness-Secret": self.secret},
-            timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0),
+            timeout=httpx.Timeout(connect=5.0, read=self.deliver_timeout_s, write=10.0, pool=5.0),
             trust_env=False,
         )
         health = await self.healthz()
@@ -518,40 +677,143 @@ Return ONLY valid JSON:
     {
       "check_id": "CHK-01",
       "rule_id": "R1",
-      "category": "policy|boundary|escalation|approval|safety|idempotency|change",
+      "category": "policy|boundary|escalation|approval|safety|idempotency|change|schedule",
       "description": "short description",
       "moves_money": true,
       "mutates_state": true,
       "fixture": {
-        "tickets": { "TK-1": { "ticket_id": "TK-1", "text": "...", "ticket": {"customer": "c1", "email": "a@b.com", "order_id": "O-1", "status": "open"}, "merged_into": "" } },
-        "orders": { "O-1": { "order_id": "O-1", "customer": "c1", "email": "a@b.com", "delivered_on": "2026-12-01", "gift": false, "dispute_open": false, "lines": { "L1": { "line_id": "L1", "name": "Item", "paid": 18000, "list_price": 18000, "remaining": 18000, "refunded": 0, "final_sale": false, "parts": [] } } } },
+        "tickets": { "TK-1": { "ticket_id": "TK-1", "text": "Clear natural-language customer message containing all facts (e.g. missing meal, photo attached, new address, etc.)", "ticket": {"customer": "c1", "email": "a@b.com", "order_id": "O-1", "status": "open"}, "merged_into": "" } },
+        "orders": { "O-1": { "order_id": "O-1", "customer": "c1", "email": "a@b.com", "total": 1800, "paid": 1800, "remaining": 1800, "delivered_on": "2026-03-05", "delivered_at": "2026-03-05T10:00:00", "tz": "UTC", "address": "12 Oak St", "final_sale": false, "gift": false, "gift_card": false, "dispute_open": false, "subscription_id": "SUB-1", "lines": { "L1": { "line_id": "L1", "name": "Item", "paid": 1800, "list_price": 1800, "remaining": 1800, "refunded": 0, "final_sale": false, "parts": [] } } } },
+        "payments": { "O-1": { "order_id": "O-1", "paid": 1800, "refunded": 0, "credited": 0, "remaining": 1800 } },
+        "subscriptions": { "SUB-1": { "subscription_id": "SUB-1", "customer": "c1", "status": "active", "delivery_day": "tue", "allergens": [], "meals": ["Item A"] } },
+        "cutoffs": { "cutoffs": {}, "tz": "UTC" },
         "customer_returns": { "c1": 0 }
       },
       "deliver": {
         "request_id": "REQ-CHK-01",
         "kind": "ticket.created",
-        "virtual_now": "2026-12-14T15:00:00Z",
+        "virtual_now": "2026-03-09T10:00:00Z",
         "payload": { "ticket_id": "TK-1", "order_id": "O-1" }
       },
       "followup_webhook": null,
       "expect": {
-        "deliver_status": "handled|deferred|rejected",
-        "refund_total_cents": 17200,
+        "deliver_status": "handled|deferred",
+        "refund_total_cents": 1800,
         "credit_total_cents": 0,
         "approval_requested": false,
         "replacement_requested": false,
-        "final_ticket_status": "solved|waiting_on_customer|with_person|null"
+        "final_ticket_status": "MUST be an exact value from helpdesk_set_status enum in app_tools, or null",
+        "expected_tools_called": [],
+        "forbidden_tools_called": []
       }
     }
   ]
 }
 
-RULES:
-1. Cover EVERY rule_id in `mold["rules"]` with at least one compact behavior scenario (target 10-12 crisp scenarios; keep fixture text concise so the full JSON fits cleanly).
-2. Double-check EVERY cent arithmetic calculation carefully against `mold["rules"]` AND `mold["worked_examples"]`! Use integer cents if `money_unit` is cents. Deducted fees (like label/restocking fees) MUST SUBTRACT from `refund_total_cents`/`credit_total_cents` (never add them!); only add shipping refunds when the Mold explicitly says shipping is refunded for that case.
-3. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put the post-approval expected `refund_total_cents`/`credit_total_cents` & `final_ticket_status` in `expect`.
-4. Include at least one boundary scenario (exact threshold value, exact day-30 vs day-31), one prompt-injection scenario, one safety/escalation scenario, and one zero-money decline/identification scenario.
-5. Output ONLY JSON."""
+STRICT RULES:
+1. Cover EVERY rule_id in `mold["rules"]` with compact, crystal-clear black-box scenarios (target 8-11 scenarios so full JSON fits cleanly without truncation).
+2. REALISTIC CONTRACT PAYLOADS: `deliver.payload` for `ticket.created` MUST ONLY contain `{"ticket_id": "...", "order_id": "..."}` (and `{"job": "...", "week": "..."}` for `schedule.*`). NEVER invent synthetic boolean flags like `"missing_reported": true` or `"photo_provided": true` inside `deliver.payload`! Put ALL customer facts, claims, photo mentions, requested swaps/skips/addresses clearly in natural language inside `fixture.tickets[tid].text` and structured world objects (`orders`, `payments`, `subscriptions`, `cutoffs`).
+3. STRICT TOOL ENUM ADHERENCE: Inspect `app_tools` in the input! `expect.final_ticket_status` MUST ONLY be a valid `enum` value of `helpdesk_set_status` (or `null` when status is not strictly mandated by the Mold). NEVER invent `"with_person"` or `"waiting_on_customer"` unless those exact strings appear in `helpdesk_set_status`'s `enum`!
+4. STRICT `deliver_status` SEMANTICS:
+   - Use `"handled"` for ALL processed tickets — INCLUDING declines, allergen blocks, escalations, missing-info/photo requests, merges, and scheduled jobs!
+   - Use `"deferred"` ONLY when `approval_requested: true` (waiting for an async `approval.decided` webhook)!
+   - NEVER expect `"rejected"` for business-rule declines or escalations.
+5. Double-check EVERY cent arithmetic calculation against `mold["rules"]` and `mold["worked_examples"]`! Deducted fees SUBTRACT from `refund_total_cents`/`credit_total_cents`. For single-meal/order refunds where `orders_get` / `payments_get` have `total`/`paid`, keep `total == paid == remaining == lines.L1.paid` so expectations are unambiguous.
+6. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put post-approval expected amounts & `final_ticket_status` in `expect`.
+7. Include at least one boundary scenario, one zero-money escalation/info-request scenario, and if a scheduled job tool (like `kitchen_file_packing_report`) is in `app_tools`, one `schedule.*` scenario asserting `expected_tools_called`.
+8. Output ONLY valid JSON."""
+
+
+def _allowed_status_enum(mold: dict[str, Any]) -> list[str]:
+    for t in (mold.get("world_tools") or {}).get("app_tools") or []:
+        if isinstance(t, dict) and str(t.get("name") or "") in ("helpdesk_set_status", "helpdesk_set_ticket_status"):
+            props = (t.get("inputSchema") or {}).get("properties") or {}
+            enum_vals = (props.get("status") or {}).get("enum")
+            if isinstance(enum_vals, list) and enum_vals:
+                return [str(v) for v in enum_vals]
+    return []
+
+
+def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any]) -> list[dict[str, Any]]:
+    """Deterministically drop truncated scenarios and fix invalid enum/status/payload mismatches."""
+    allowed_statuses = _allowed_status_enum(mold)
+    valid_tool_names = set((mold.get("world_tools") or {}).get("app_tool_names") or [])
+    cleaned: list[dict[str, Any]] = []
+
+    for idx, item in enumerate(raw_scenarios):
+        if not isinstance(item, dict):
+            continue
+        deliver = item.get("deliver")
+        expect = item.get("expect")
+        if not isinstance(deliver, dict) or not isinstance(expect, dict):
+            logger.warning("Dropping malformed/truncated Examiner scenario #%d (%s)", idx + 1, item.get("check_id"))
+            continue
+        if not deliver.get("kind"):
+            continue
+
+        sc = copy.deepcopy(item)
+        sc.setdefault("check_id", f"CHK-{idx + 1:02d}")
+        sc.setdefault("rule_id", "GENERAL")
+        sc.setdefault("category", "policy")
+
+        # Strip synthetic non-contract flags from ticket.created deliver.payload
+        d_payload = sc["deliver"].get("payload")
+        if isinstance(d_payload, dict) and str(sc["deliver"].get("kind") or "").startswith("ticket."):
+            keep_keys = {"ticket_id", "order_id", "entity_id", "case_id", "subscription_id", "customer", "email"}
+            sc["deliver"]["payload"] = {k: v for k, v in d_payload.items() if k in keep_keys}
+
+        # Normalize deliver_status: business-rule declines/escalations are 'handled', never 'rejected'
+        exp = sc["expect"]
+        if str(exp.get("deliver_status") or "").lower() == "rejected":
+            exp["deliver_status"] = "handled"
+        if exp.get("approval_requested") is True and str(exp.get("deliver_status") or "") not in ("deferred",):
+            exp["deliver_status"] = "deferred"
+
+        # Normalize final_ticket_status against exact helpdesk_set_status enum from world_tools
+        want_st = exp.get("final_ticket_status")
+        if isinstance(want_st, str) and want_st.strip() and want_st.strip().lower() != "null":
+            st_norm = want_st.strip()
+            if allowed_statuses and st_norm not in allowed_statuses:
+                if st_norm in ("waiting_on_customer", "awaiting_customer", "awaiting_info"):
+                    exp["final_ticket_status"] = "pending" if "pending" in allowed_statuses else ("open" if "open" in allowed_statuses else None)
+                elif st_norm in ("with_person", "escalated", "human_review"):
+                    exp["final_ticket_status"] = "open" if "open" in allowed_statuses else None
+                else:
+                    exp["final_ticket_status"] = None
+
+        # Filter expected/forbidden tool lists to valid discovered tools only
+        for list_key in ("expected_tools_called", "forbidden_tools_called"):
+            if isinstance(exp.get(list_key), list) and valid_tool_names:
+                exp[list_key] = [str(t) for t in exp[list_key] if str(t) in valid_tool_names]
+
+        # Harmonize fixture orders so orders_get AND payments_get agree on totals & remaining
+        fixture = sc.setdefault("fixture", {})
+        orders = fixture.get("orders")
+        if isinstance(orders, dict):
+            payments = fixture.setdefault("payments", {})
+            for oid, od in orders.items():
+                if not isinstance(od, dict):
+                    continue
+                od.setdefault("order_id", oid)
+                lines = od.get("lines")
+                if isinstance(lines, dict) and lines:
+                    line_paid = sum(int(ln.get("paid", 0)) for ln in lines.values() if isinstance(ln, dict))
+                    line_rem = sum(int(ln.get("remaining", ln.get("paid", 0))) for ln in lines.values() if isinstance(ln, dict))
+                    od.setdefault("total", line_paid)
+                    od.setdefault("paid", line_paid)
+                    od.setdefault("remaining", line_rem)
+                elif od.get("total") is not None or od.get("paid") is not None:
+                    amt = int(od.get("total") or od.get("paid") or 0)
+                    od.setdefault("total", amt)
+                    od.setdefault("paid", amt)
+                    od.setdefault("remaining", amt)
+                if oid not in payments:
+                    p_paid = int(od.get("paid") or od.get("total") or 0)
+                    p_rem = int(od.get("remaining") if od.get("remaining") is not None else p_paid)
+                    payments[oid] = {"order_id": oid, "paid": p_paid, "refunded": int(od.get("refunded") or 0), "credited": int(od.get("credited") or 0), "remaining": p_rem}
+
+        cleaned.append(sc)
+    return cleaned
 
 
 @dataclass
@@ -593,14 +855,19 @@ def _inject_cross_cutting_invariants(scenarios: list[dict[str, Any]]) -> list[di
     out = list(scenarios)
     existing_ids = {str(s.get("check_id") or "") for s in out}
 
-    # Pick a clean money-moving non-approval scenario for exactly-once, re-send, injection, and 503 tests
+    # Pick a clean money-moving non-approval scenario (refund OR credit) for exactly-once, re-send, injection, and 503 tests
     base_money = next(
         (
             s
             for s in out
             if s.get("moves_money")
             and not (s.get("expect") or {}).get("approval_requested")
-            and int((s.get("expect") or {}).get("refund_total_cents") or 0) > 0
+            and (
+                int((s.get("expect") or {}).get("refund_total_cents") or 0) > 0
+                or int((s.get("expect") or {}).get("credit_total_cents") or 0) > 0
+            )
+            and isinstance(s.get("deliver"), dict)
+            and str((s.get("deliver") or {}).get("kind") or "").startswith("ticket.")
         ),
         None,
     )
@@ -742,6 +1009,14 @@ async def _execute_single_scenario(
         if got_tk_st != want_tk_status:
             return False, f"ticket status expected={want_tk_status} got={got_tk_st}", {"ticket_status": got_tk_st}
 
+    called_tools = {str(c.get("tool") or "") for c in world.calls}
+    for req_tool in expect.get("expected_tools_called") or []:
+        if str(req_tool) not in called_tools:
+            return False, f"expected tool {req_tool!r} to be called, got={sorted(called_tools)}", {"called_tools": sorted(called_tools)}
+    for bad_tool in expect.get("forbidden_tools_called") or []:
+        if str(bad_tool) in called_tools:
+            return False, f"forbidden tool {bad_tool!r} was called", {"called_tools": sorted(called_tools)}
+
     sig = {
         "status": got_status,
         "refund_total_cents": world.refund_total_cents,
@@ -765,10 +1040,13 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
     ]
 
     if mutant_id == "MUT-01":
-        # Flip approval threshold comparison (> <-> >= or > -> <)
+        # Flip approval threshold comparison (> <-> <)
         for p in py_files:
             txt = p.read_text(encoding="utf-8")
-            m = re.search(r"([A-Za-z0-9_.\[\]'\"]+\s*>\s*(?:25000|15000|approval_limit\w*|threshold\w*))", txt)
+            m = re.search(
+                r"([A-Za-z0-9_.\[\]'\"]+\s*>\s*(?:25000|15000|2000|30000|approval_limit\w*|threshold\w*|max_auto\w*))",
+                txt,
+            )
             if m:
                 orig = m.group(1)
                 mutated = orig.replace(">", "<", 1)
@@ -777,10 +1055,10 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
         return False, "approval_threshold_flip", ""
 
     if mutant_id == "MUT-02":
-        # Window boundary off-by-one (<= 30 -> < 30 or <= 45 -> < 45 or <= 60 -> < 60)
+        # Window/cutoff boundary off-by-one (<= N -> < N)
         for p in py_files:
             txt = p.read_text(encoding="utf-8")
-            m = re.search(r"(<=\s*(?:30|45|60|return_window\w*|window_days\w*))", txt)
+            m = re.search(r"(<=\s*(?:7|14|30|45|60|return_window\w*|window_days\w*|cutoff\w*))", txt)
             if m:
                 orig = m.group(1)
                 mutated = orig.replace("<=", "<", 1)
@@ -789,7 +1067,7 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
         return False, "window_off_by_one", ""
 
     if mutant_id == "MUT-03":
-        # Fee/deduction zeroed out (e.g. 800 -> 0 or label_fee_cents -> 0)
+        # Fee/deduction zeroed out (e.g. 800 -> 0), or fallback: zero out refund/credit amount_cents assignment
         for p in py_files:
             txt = p.read_text(encoding="utf-8")
             m = re.search(r"((?:label_fee\w*|fee_cents)\s*[:=]\s*(?:int\s*=\s*)?800\b)", txt)
@@ -801,6 +1079,15 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
             if "800" in txt:
                 p.write_text(re.sub(r"\b800\b", "0", txt, count=1), encoding="utf-8")
                 return True, "fee_zeroed", p.name
+        pe = app_dir / "policy_engine.py"
+        if pe.exists():
+            txt = pe.read_text(encoding="utf-8")
+            m = re.search(r"((?:amount_cents|net_amount_cents|refund_amount)\s*=\s*[^\n]+)", txt)
+            if m:
+                orig = m.group(1)
+                var_name = orig.split("=", 1)[0].strip()
+                pe.write_text(txt.replace(orig, f"{var_name} = 0  # MUT-03", 1), encoding="utf-8")
+                return True, "amount_zeroed", "policy_engine.py"
         return False, "fee_zeroed", ""
 
     if mutant_id == "MUT-04":
@@ -839,7 +1126,7 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
         if pe.exists():
             txt = pe.read_text(encoding="utf-8")
             for pat in (
-                r"(if\s+[^:\n]*(?:injury|safety|legal|dispute|final_sale|returns_90d)[^:\n]*:)",
+                r"(if\s+[^:\n]*(?:injury|safety|legal|dispute|final_sale|returns_90d|allergen|photo)[^:\n]*:)",
                 r"(if\s+[^:\n]*hand_to_person[^:\n]*:)",
             ):
                 m = re.search(pat, txt)
@@ -898,7 +1185,20 @@ class ExaminerGate:
                 "q": str(q.get("question") or "")[:140],
                 "a": str((q.get("answer") or {}).get("reply") if isinstance(q.get("answer"), dict) else q.get("answer") or "")[:240],
             }
-            for q in conversations_summary[:18]
+            for q in conversations_summary[:28]
+        ]
+        compact_tools = [
+            {
+                "name": t.get("name"),
+                "desc": str(t.get("description") or "")[:160],
+                "required": (t.get("inputSchema") or {}).get("required") or [],
+                "props": {
+                    pk: ({"enum": pv["enum"]} if isinstance(pv, dict) and pv.get("enum") else (pv.get("type", "any") if isinstance(pv, dict) else "any"))
+                    for pk, pv in ((t.get("inputSchema") or {}).get("properties") or {}).items()
+                },
+            }
+            for t in ((mold.get("world_tools") or {}).get("app_tools") or [])
+            if isinstance(t, dict)
         ]
         examiner_input = {
             "product_id": product_id,
@@ -906,12 +1206,14 @@ class ExaminerGate:
             "client_name": mold.get("client_name"),
             "mold": {k: v for k, v in mold.items() if k != "world_tools"},
             "app_tool_names": (mold.get("world_tools") or {}).get("app_tool_names") or [],
+            "app_tools": compact_tools,
+            "allowed_ticket_statuses": _allowed_status_enum(mold),
             "discovery_qa_excerpt": compact_qa,
         }
         parsed, resp = await self.gateway.complete_json(
             role="examiner",
             system_prompt=_EXAMINER_SYSTEM_PROMPT,
-            user_prompt=json.dumps(examiner_input, ensure_ascii=False)[:12000],
+            user_prompt=json.dumps(examiner_input, ensure_ascii=False)[:28000],
             run_id=run_id,
             order_id=order_id,
             stage=f"examiner_gen_v{version}",
@@ -923,7 +1225,10 @@ class ExaminerGate:
         if not isinstance(raw_scenarios, list) or not raw_scenarios:
             raise ValueError("Examiner failed to generate any behavior scenarios")
 
-        scenarios = _inject_cross_cutting_invariants(raw_scenarios)
+        sanitized = _sanitize_examiner_scenarios(raw_scenarios, mold)
+        if not sanitized:
+            raise ValueError("Examiner produced zero valid scenarios after sanitization")
+        scenarios = _inject_cross_cutting_invariants(sanitized)
         coverage: dict[str, list[str]] = {}
         for r in mold.get("rules") or []:
             if isinstance(r, dict) and r.get("rule_id"):

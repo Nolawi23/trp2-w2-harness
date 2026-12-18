@@ -1,0 +1,408 @@
+"""Unit tests for Part A (A1 question bank, A2 discovery loop, A3 --discovery-only, A4 sent_wall_ms guard, A5 notice, A6 practice samples)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from fake_halden_world import FakeHaldenWorld
+from harness.autonomous_worker import AutonomousOrderWorker
+from harness.cli import parse_config
+from harness.config import HarnessConfig
+from harness.discovery_mold import load_question_bank, run_live_discovery
+from harness.front_door import DEFERRED_GUARD_SUMMARY, FrontDoor
+from harness.llm_gateway import LLMGateway
+from harness.practice_probe import run_practice_probe
+from harness.relay import _extract_sent_wall_ms
+from harness.safe_fallback import build_safe_fallback_release
+from harness.storage import StateStore
+from harness.world_client import DiscoveredWorldTools, WorldMCPClient
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BANK_PATH = REPO_ROOT / "src" / "harness" / "larkspur_questions.yaml"
+
+
+def _make_store(tmp_path: Path) -> StateStore:
+    return StateStore(
+        db_path=tmp_path / "state" / "state.db",
+        deliveries_dir=tmp_path / "deliveries",
+        ledger_dir=tmp_path / "ledger",
+        logs_dir=tmp_path / "logs",
+        conversations_dir=tmp_path / "conversations",
+    )
+
+
+def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
+    bank = load_question_bank(BANK_PATH)
+    assert len(bank) == 40
+    by_persona = Counter(item["persona"] for item in bank)
+    assert dict(by_persona) == {"roisin": 10, "declan": 10, "aoife": 11, "tomas": 9}
+
+    seen_topics: set[tuple[str, str]] = set()
+    for item in bank:
+        assert item["persona"] in ("roisin", "declan", "aoife", "tomas")
+        assert item["topic"]
+        assert item["why"]
+        assert 10 <= len(item["question"]) <= 200
+        key = (item["persona"], item["topic"])
+        assert key not in seen_topics
+        seen_topics.add(key)
+
+    by_topic = {item["topic"]: item for item in bank}
+    for known in ("packing_cutoffs", "missing_and_spoiled", "reply_signature"):
+        assert by_topic[known].get("allow_followup") is False
+
+
+def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    bank_file = tmp_path / "bank.yaml"
+    bank_file.write_text(
+        '- persona: aoife\n'
+        '  topic: limit\n'
+        '  question: "Which refunds need your approval?"\n'
+        '  why: "limit"\n'
+        '- persona: aoife\n'
+        '  topic: repeat_topic\n'
+        '  question: "What about credits?"\n'
+        '  why: "repeat"\n'
+        '- persona: tomas\n'
+        '  topic: greeting_topic\n'
+        '  question: "Anything else?"\n'
+        '  why: "deflection"\n'
+        '- persona: declan\n'
+        '  topic: cutoff\n'
+        '  question: "When are cutoffs?"\n'
+        '  why: "cutoff"\n'
+        '  allow_followup: false\n'
+        '- persona: roisin\n'
+        '  topic: merge\n'
+        '  question: "How do we handle duplicate tickets?"\n'
+        '  why: "merge"\n',
+        encoding="utf-8",
+    )
+
+    class _FakeWorld:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def call_view(self) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "data": {
+                    "personas": [
+                        {"id": "aoife"},
+                        {"id": "tomas"},
+                        {"id": "declan"},
+                        {"id": "roisin"},
+                    ]
+                },
+            }
+
+        async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True, "data": {"pages": []}}
+
+        async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+            self.calls.append((persona_id, question))
+            if persona_id == "aoife":
+                # First question gives novel €300 reply; follow-up & second question repeat it
+                return {"ok": True, "data": {"reply": "Refunds over €300 need approval in #accounts."}}
+            if persona_id == "tomas":
+                return {"ok": True, "data": {"reply": "I look after our office customers. What would you like to know?"}}
+            if persona_id == "declan":
+                return {"ok": True, "data": {"reply": "Boxes close at 18:00 local time before packing day."}}
+            return {"ok": True, "data": {"reply": "Merge duplicate tickets into the original ticket."}}
+
+    async def _run() -> None:
+        wc = _FakeWorld()
+        gw = LLMGateway(store=store, environ={})
+        discovered = DiscoveredWorldTools(
+            factory_tools=[{"name": "view"}, {"name": "ask_person"}],
+            app_tools=[],
+        )
+        try:
+            # Cap at 5 total calls across primary + follow-ups (Addendum #1)
+            bundle = await run_live_discovery(
+                world_client=wc,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-a2",
+                order_id="o-a2",
+                client_name="Demo",
+                request_text="Build desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=5,
+                question_bank_path=bank_file,
+            )
+            # Call 1: aoife limit (novel €300) -> Call 2: aoife followup naming €300 (repeats -> move on!)
+            # Call 3: aoife repeat_topic (repeats -> NO followup!)
+            # Call 4: tomas greeting_topic (greeting -> NO followup!)
+            # Call 5: declan cutoff (allow_followup: false -> hits hard cap 5 -> stops before roisin!)
+            assert len(wc.calls) == 5
+            assert len(bundle.qa) == 5
+            assert "€300" in wc.calls[1][1]
+            assert bundle.qa[1]["source"] == "followup:limit"
+            assert bundle.qa[2]["source"] == "bank:repeat_topic"
+            assert bundle.qa[3]["source"] == "bank:greeting_topic"
+            assert bundle.qa[4]["source"] == "bank:cutoff"
+
+            conv_lines = (tmp_path / "conversations" / "r-a2.jsonl").read_text(encoding="utf-8").splitlines()
+            ask_lines = [json.loads(l) for l in conv_lines if json.loads(l).get("kind") == "ask_person"]
+            assert len(ask_lines) == 5
+        finally:
+            await gw.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_a3_cli_and_discovery_only_mode_skips_builder_and_ships_fallback(tmp_path: Path) -> None:
+    cfg, _, _ = parse_config(
+        [
+            "--env",
+            "dev",
+            "--mode",
+            "runtime",
+            "--discovery-only",
+            "--question-bank",
+            str(BANK_PATH),
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    assert cfg.discovery_only is True
+    assert cfg.question_bank_path == BANK_PATH
+
+    # Run AutonomousOrderWorker end-to-end against FakeHaldenWorld in --discovery-only mode
+    world = FakeHaldenWorld(wrap_inner_result=True)
+    bank_file = tmp_path / "mini_bank.yaml"
+    bank_file.write_text(
+        '- persona: rosa\n'
+        '  topic: tone\n'
+        '  question: "How should we sign replies?"\n'
+        '  why: "sig"\n'
+        '  allow_followup: false\n',
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        cfg_run = HarnessConfig(
+            env="dev",
+            mode="runtime",
+            data_dir=tmp_path,
+            discovery_only=True,
+            question_bank_path=bank_file,
+        )
+        store = _make_store(tmp_path)
+        fd = FrontDoor(cfg_run, store)
+        worker = AutonomousOrderWorker(
+            cfg_run,
+            store,
+            fd,
+            publish_mode="local",
+            world_transport=world.transport(),
+        )
+        # Ensure builder & examiner are NEVER invoked (raise if called!)
+        async def _must_not_run(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Builder/Examiner must not run in --discovery-only mode")
+
+        worker.coder.build_or_repair = _must_not_run  # type: ignore[method-assign]
+        worker.examiner.generate_holdout_suite = _must_not_run  # type: ignore[method-assign]
+        worker.gateway = LLMGateway(store=store, environ={})  # Zero LLM keys -> tests deterministic Mold fallback!
+
+        async def _fake_deploy(**kwargs: Any) -> dict[str, Any]:
+            store.set_product_version(
+                kwargs["product_id"],
+                kwargs["version"],
+                run_id=kwargs["run_id"],
+                order_id=kwargs["order_id"],
+            )
+            return {"version": kwargs["version"], "commit_sha": kwargs["commit_sha"], "port": 0}
+
+        worker.process_manager.deploy_version = _fake_deploy  # type: ignore[method-assign]
+        fd.order_runner = worker
+        try:
+            sub1 = await fd.submit_order(
+                {
+                    "order_id": "ord-1",
+                    "run_id": "run-disc-only",
+                    "kind": "new_product",
+                    "client_name": "Demo Co",
+                    "request_text": "Build desk",
+                    "virtual_now": "2026-03-08T18:00:00Z",
+                    "world": {
+                        "mcp_url": "https://simhours.10academy.org/api/mcp",
+                        "factory_token": world.factory_token,
+                        "app_token": world.app_token,
+                    },
+                }
+            )
+            pid = sub1["product_id"]
+            await fd.drain_background_tasks(timeout=15.0)
+            st1 = store.get_order("ord-1", run_id="run-disc-only")
+            assert st1 is not None and st1.state == "live" and st1.release == "1.0.0"
+            assert len(world.build_completes) == 1
+            # A6: practice-samples-<run_id>.json created!
+            assert (tmp_path / "logs" / "practice-samples-run-disc-only.json").exists()
+
+            # Change order in --discovery-only mode -> safe fallback v2 immediately!
+            await fd.submit_order(
+                {
+                    "order_id": "chg-1",
+                    "run_id": "run-disc-only",
+                    "kind": "change",
+                    "product_id": pid,
+                    "client_name": "Demo Co",
+                    "request_text": "Change cutoff",
+                    "virtual_now": "2026-03-10T13:00:00Z",
+                    "world": {
+                        "mcp_url": "https://simhours.10academy.org/api/mcp",
+                        "factory_token": world.factory_token,
+                        "app_token": world.app_token,
+                    },
+                }
+            )
+            await fd.drain_background_tasks(timeout=15.0)
+            assert len(world.change_lives) == 1
+
+            # Verify ledger recorded "builder skipped by design" for both v1 and v2
+            ledger_lines = [
+                json.loads(l)
+                for l in (tmp_path / "ledger" / "run-disc-only.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            skipped = [
+                r
+                for r in ledger_lines
+                if (r.get("details") or {}).get("reason") == "builder skipped by design"
+            ]
+            assert len(skipped) == 2
+        finally:
+            await worker.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_a4_deliver_guard_from_sent_wall_ms_logs_lag_and_never_errors(tmp_path: Path) -> None:
+    # Verify sent_wall_ms extraction across all Relay envelope shapes
+    assert _extract_sent_wall_ms({"sent_wall_ms": 1700000000000}) == 1700000000000
+    assert _extract_sent_wall_ms({"sent_at": "2026-12-18T16:37:19.246000+00:00"}) == 1797611839246
+    assert _extract_sent_wall_ms({"deadline_ms": 1797611899246}) == 1797611839246
+
+    async def _run() -> None:
+        cfg = HarnessConfig(env="dev", mode="runtime", data_dir=tmp_path)
+        store = _make_store(tmp_path)
+        store.set_product_version("p-guard", "1.0.0", run_id="r-a4", order_id="o-1")
+        fd = FrontDoor(cfg, store)
+
+        async def _slow_handler(args: dict[str, Any], ver: str) -> dict[str, Any]:
+            if args["request_id"] == "REQ-CRASH":
+                raise RuntimeError("simulated upstream failure")
+            if args["request_id"] == "REQ-SLOW":
+                await asyncio.sleep(2.0)
+            return {"status": "handled", "summary": "ok"}
+
+        fd.set_deliver_handler(_slow_handler)
+        try:
+            now_ms = int(time.time() * 1000)
+
+            # 1. Normal fast delivery logs receipt_lag_ms
+            r_ok = await fd.deliver(
+                {"product_id": "p-guard", "request_id": "REQ-OK", "kind": "ticket.created", "virtual_now": "2026-03-09T09:00:00Z", "payload": {"ticket_id": "T1"}},
+                sent_wall_ms=now_ms - 350,
+                receipt_wall_ms=now_ms,
+                guard_ms=50_000,
+            )
+            assert r_ok["status"] == "handled"
+
+            # 2. Slow handler times out against sent_wall_ms + guard_ms -> deferred, NEVER error!
+            r_slow = await fd.deliver(
+                {"product_id": "p-guard", "request_id": "REQ-SLOW", "kind": "ticket.created", "virtual_now": "2026-03-09T09:01:00Z", "payload": {"ticket_id": "T2"}},
+                sent_wall_ms=int(time.time() * 1000) - 100,
+                receipt_wall_ms=int(time.time() * 1000),
+                guard_ms=250,
+            )
+            assert r_slow["status"] == "deferred"
+            assert r_slow["summary"] == DEFERRED_GUARD_SUMMARY
+
+            # 3. Already past sent_wall_ms + 50s upon receipt -> deferred immediately before dispatch!
+            r_late = await fd.deliver(
+                {"product_id": "p-guard", "request_id": "REQ-LATE", "kind": "ticket.created", "virtual_now": "2026-03-09T09:02:00Z", "payload": {"ticket_id": "T3"}},
+                sent_wall_ms=int(time.time() * 1000) - 51_000,
+                receipt_wall_ms=int(time.time() * 1000),
+                guard_ms=50_000,
+            )
+            assert r_late["status"] == "deferred"
+            assert r_late["summary"] == DEFERRED_GUARD_SUMMARY
+
+            # 4. Handler exception -> deferred, NEVER error, logs exact exception_type!
+            r_crash = await fd.deliver(
+                {"product_id": "p-guard", "request_id": "REQ-CRASH", "kind": "ticket.created", "virtual_now": "2026-03-09T09:03:00Z", "payload": {"ticket_id": "T4"}},
+                sent_wall_ms=int(time.time() * 1000) - 120,
+                receipt_wall_ms=int(time.time() * 1000),
+                guard_ms=50_000,
+            )
+            assert r_crash["status"] == "deferred"
+            assert r_crash["summary"] == DEFERRED_GUARD_SUMMARY
+
+            deliv_rows = [
+                json.loads(l)
+                for l in (tmp_path / "deliveries" / "r-a4.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            assert len(deliv_rows) == 4
+            assert deliv_rows[0]["receipt_lag_ms"] == 350
+            assert deliv_rows[1]["exception_type"] == "TimeoutError"
+            assert deliv_rows[2]["exception_type"] == "DeadlineExceededBeforeDispatch"
+            assert deliv_rows[3]["exception_type"] == "RuntimeError"
+        finally:
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_a5_fallback_notice_uses_actual_status_enum_open_not_with_person(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    try:
+        product_root = tmp_path / "products" / "fb-enum"
+        product_root.mkdir(parents=True)
+        import subprocess
+        subprocess.run(["git", "-C", str(product_root), "init", "-b", "main"], check=True, capture_output=True)
+        mold = {
+            "product_id": "fb-enum",
+            "version": "1.0.0",
+            "world_tools": {
+                "app_tool_names": ["helpdesk_set_status"],
+                "app_tools": [
+                    {
+                        "name": "helpdesk_set_status",
+                        "inputSchema": {
+                            "properties": {"status": {"type": "string", "enum": ["open", "pending", "solved", "closed"]}},
+                            "required": ["ticket_id", "status", "idempotency_key"],
+                        },
+                    }
+                ],
+            },
+        }
+        build_safe_fallback_release(
+            product_root=product_root,
+            mold=mold,
+            run_id="r-a5",
+            order_id="o-a5",
+            issue_number=1,
+            failed_verdicts=[],
+            store=store,
+        )
+        notice = (product_root / "FALLBACK_NOTICE.md").read_text(encoding="utf-8")
+        assert "`open`" in notice
+        assert "with_person" not in notice
+    finally:
+        store.close()

@@ -15,7 +15,13 @@ import httpx
 from harness.builder_sandbox import BuilderToolSandbox, BuiltinCoder, DeterministicScaffolder
 from harness.config import HarnessConfig
 from harness.contract_worker import bump_release_version
-from harness.discovery_mold import DiscoveryBundle, render_mold_markdown, run_live_discovery, synthesize_mold
+from harness.discovery_mold import (
+    DiscoveryBundle,
+    build_fallback_mold,
+    render_mold_markdown,
+    run_live_discovery,
+    synthesize_mold,
+)
 from harness.examiner_gate import ExaminerGate, GateOutcome
 from harness.front_door import FrontDoor
 from harness.git_publisher import BotGitPublisher
@@ -210,6 +216,7 @@ class AutonomousOrderWorker:
                     client_name=client_name,
                     request_text=request_text,
                     virtual_now=virtual_now,
+                    question_bank_path=self.config.question_bank_path,
                 )
                 # C1 Step 4: PRACTICE PROBE — call read-only service tools on PRACTICE copy (factory_token ONLY)
                 self.store.update_order_status(
@@ -235,15 +242,44 @@ class AutonomousOrderWorker:
 
             # 2. Mold Synthesis
             prev_mold = self._molds.get(product_id) if is_change else None
-            mold = await synthesize_mold(
-                bundle=bundle,
-                product_id=product_id,
-                version=target_version,
-                gateway=self.gateway,
-                store=self.store,
-                previous_mold=prev_mold,
-                change_request_text=request_text if is_change else None,
-            )
+            if self.config.discovery_only and is_change:
+                # A3: On change order in --discovery-only mode, skip LLM wait and ship safe fallback v2 immediately!
+                mold = build_fallback_mold(
+                    bundle=bundle,
+                    product_id=product_id,
+                    version=target_version,
+                    previous_mold=prev_mold,
+                    change_request_text=request_text,
+                )
+            elif self.config.discovery_only:
+                try:
+                    mold = await synthesize_mold(
+                        bundle=bundle,
+                        product_id=product_id,
+                        version=target_version,
+                        gateway=self.gateway,
+                        store=self.store,
+                        previous_mold=prev_mold,
+                        change_request_text=None,
+                    )
+                except Exception as exc:
+                    logger.warning("Mold LLM synthesis failed in --discovery-only (using deterministic Mold): %s", exc)
+                    mold = build_fallback_mold(
+                        bundle=bundle,
+                        product_id=product_id,
+                        version=target_version,
+                        previous_mold=prev_mold,
+                    )
+            else:
+                mold = await synthesize_mold(
+                    bundle=bundle,
+                    product_id=product_id,
+                    version=target_version,
+                    gateway=self.gateway,
+                    store=self.store,
+                    previous_mold=prev_mold,
+                    change_request_text=request_text if is_change else None,
+                )
             self._molds[product_id] = mold
             mold_md = render_mold_markdown(mold)
 
@@ -274,72 +310,84 @@ class AutonomousOrderWorker:
                 issue_number=published.issue_number,
             )
 
-            # 4. Build + Examiner Holdout Generation in Parallel (C1 Q3.3!)
-            sandbox = BuilderToolSandbox(
-                product_root=product_root,
-                tmp_base_dir=self.tmp_dir,
-                store=self.store,
-                run_id=run_id,
-                order_id=order_id,
-            )
-            examiner_task = asyncio.create_task(
-                self.examiner.generate_holdout_suite(
-                    mold=mold,
-                    conversations_summary=bundle.qa,
+            is_fallback_release = False
+            gate: GateOutcome
+            if self.config.discovery_only:
+                # A3: --discovery-only skips LLM builder & Examiner, logs 'builder skipped by design', deploys safe fallback
+                self.store.append_ledger_log(
                     run_id=run_id,
                     order_id=order_id,
+                    stage=f"builder_v{target_version}",
+                    status="skipped",
+                    details={
+                        "reason": "builder skipped by design",
+                        "mode": "discovery_only",
+                        "product_id": product_id,
+                        "version": target_version,
+                        "kind": kind,
+                    },
                 )
-            )
-            builder_task = asyncio.create_task(
-                self.coder.build_or_repair(
-                    sandbox=sandbox,
+                fb = build_safe_fallback_release(
+                    product_root=product_root,
                     mold=mold,
                     run_id=run_id,
                     order_id=order_id,
                     issue_number=published.issue_number,
-                    max_turns=14 if is_change else 24,
+                    failed_verdicts=[],
+                    store=self.store,
+                    author_name=self.publisher.bot_login,
+                    author_email=self.publisher.bot_email,
+                    reason_note="builder skipped by design (--discovery-only mode).",
                 )
-            )
-            (holdout_dir, scenarios, cov), build_res = await asyncio.gather(examiner_task, builder_task)
-            cur_sha = build_res.commit_sha
+                cur_sha = fb["commit_sha"]
+                is_fallback_release = True
+                gate = GateOutcome(
+                    passed=False,
+                    sdk_integrity_ok=True,
+                    sdk_mismatches=[],
+                    verdicts=[],
+                    k3_checks_total=0,
+                    k3_checks_passed=0,
+                    coverage_matrix={},
+                )
+            else:
+                # 4. Build + Examiner Holdout Generation in Parallel (C1 Q3.3!)
+                sandbox = BuilderToolSandbox(
+                    product_root=product_root,
+                    tmp_base_dir=self.tmp_dir,
+                    store=self.store,
+                    run_id=run_id,
+                    order_id=order_id,
+                )
+                examiner_task = asyncio.create_task(
+                    self.examiner.generate_holdout_suite(
+                        mold=mold,
+                        conversations_summary=bundle.qa,
+                        run_id=run_id,
+                        order_id=order_id,
+                    )
+                )
+                builder_task = asyncio.create_task(
+                    self.coder.build_or_repair(
+                        sandbox=sandbox,
+                        mold=mold,
+                        run_id=run_id,
+                        order_id=order_id,
+                        issue_number=published.issue_number,
+                        max_turns=14 if is_change else 24,
+                    )
+                )
+                (holdout_dir, scenarios, cov), build_res = await asyncio.gather(examiner_task, builder_task)
+                cur_sha = build_res.commit_sha
 
-            # 5. Examiner Gate + Bounded Repair Loop (max 3 rounds)
-            self.store.update_order_status(
-                order_id,
-                run_id=run_id,
-                state="testing",
-                stage="examiner_gate",
-                note=f"Running isolated examiner gate + k=3 for v{target_version}",
-            )
-            gate: GateOutcome = await self.examiner.evaluate_candidate(
-                product_root=product_root,
-                mold=mold,
-                scenarios=scenarios,
-                coverage_matrix=cov,
-                holdout_dir=holdout_dir,
-                run_id=run_id,
-                order_id=order_id,
-                commit_sha=cur_sha,
-                is_change_order=is_change,
-                k_money_runs=3,
-            )
-            for repair_round in range(1, 4):
-                if gate.passed or time.monotonic() >= deadline_mono:
-                    break
-                failed_verdicts = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
-                if not failed_verdicts:
-                    break
-                rep = await self.coder.build_or_repair(
-                    sandbox=sandbox,
-                    mold=mold,
+                # 5. Examiner Gate + Bounded Repair Loop (max 3 rounds)
+                self.store.update_order_status(
+                    order_id,
                     run_id=run_id,
-                    order_id=order_id,
-                    issue_number=published.issue_number,
-                    verdicts=failed_verdicts,
-                    repair_round=repair_round,
-                    max_turns=14,
+                    state="testing",
+                    stage="examiner_gate",
+                    note=f"Running isolated examiner gate + k=3 for v{target_version}",
                 )
-                cur_sha = rep.commit_sha
                 gate = await self.examiner.evaluate_candidate(
                     product_root=product_root,
                     mold=mold,
@@ -352,32 +400,60 @@ class AutonomousOrderWorker:
                     is_change_order=is_change,
                     k_money_runs=3,
                 )
+                for repair_round in range(1, 4):
+                    if gate.passed or time.monotonic() >= deadline_mono:
+                        break
+                    failed_verdicts = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
+                    if not failed_verdicts:
+                        break
+                    rep = await self.coder.build_or_repair(
+                        sandbox=sandbox,
+                        mold=mold,
+                        run_id=run_id,
+                        order_id=order_id,
+                        issue_number=published.issue_number,
+                        verdicts=failed_verdicts,
+                        repair_round=repair_round,
+                        max_turns=14,
+                    )
+                    cur_sha = rep.commit_sha
+                    gate = await self.examiner.evaluate_candidate(
+                        product_root=product_root,
+                        mold=mold,
+                        scenarios=scenarios,
+                        coverage_matrix=cov,
+                        holdout_dir=holdout_dir,
+                        run_id=run_id,
+                        order_id=order_id,
+                        commit_sha=cur_sha,
+                        is_change_order=is_change,
+                        k_money_runs=3,
+                    )
 
-            # C1 Step 5: SAFE FALLBACK — if gate still fails after repair rounds, release zero-money
-            # human-escalation version, log status="fallback" in ledger, and ALWAYS call mark_build_complete!
-            is_fallback_release = False
-            if not gate.passed:
-                failed_list = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
-                fb = build_safe_fallback_release(
-                    product_root=product_root,
-                    mold=mold,
-                    run_id=run_id,
-                    order_id=order_id,
-                    issue_number=published.issue_number,
-                    failed_verdicts=failed_list,
-                    store=self.store,
-                    author_name=self.publisher.bot_login,
-                    author_email=self.publisher.bot_email,
-                )
-                cur_sha = fb["commit_sha"]
-                is_fallback_release = True
-                logger.warning(
-                    "SAFE FALLBACK activated for %s@%s (sha=%s): %d gate verdicts failed; zero-money escalation deployed.",
-                    product_id,
-                    target_version,
-                    cur_sha[:8],
-                    len(failed_list),
-                )
+                # C1 Step 5: SAFE FALLBACK — if gate still fails after repair rounds, release zero-money
+                # human-escalation version, log status="fallback" in ledger, and ALWAYS call mark_build_complete!
+                if not gate.passed:
+                    failed_list = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
+                    fb = build_safe_fallback_release(
+                        product_root=product_root,
+                        mold=mold,
+                        run_id=run_id,
+                        order_id=order_id,
+                        issue_number=published.issue_number,
+                        failed_verdicts=failed_list,
+                        store=self.store,
+                        author_name=self.publisher.bot_login,
+                        author_email=self.publisher.bot_email,
+                    )
+                    cur_sha = fb["commit_sha"]
+                    is_fallback_release = True
+                    logger.warning(
+                        "SAFE FALLBACK activated for %s@%s (sha=%s): %d gate verdicts failed; zero-money escalation deployed.",
+                        product_id,
+                        target_version,
+                        cur_sha[:8],
+                        len(failed_list),
+                    )
 
             # Practice reset before live release (new_product)
             if not is_change and discovered.resolve_factory_tool("practice_reset"):

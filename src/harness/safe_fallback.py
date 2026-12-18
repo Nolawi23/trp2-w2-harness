@@ -155,6 +155,22 @@ def _run_git(product_root: Path, args: list[str], *, author_name: str, author_em
     return proc.stdout.strip()
 
 
+def _resolve_fallback_status_from_mold(mold: dict[str, Any]) -> str:
+    tools = (mold.get("world_tools") or {}).get("app_tools") or []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        name = str(t.get("name") or "").lower()
+        if name in ("helpdesk_set_status", "helpdesk_set_ticket_status") or name.endswith("_set_status"):
+            props = ((t.get("inputSchema") or {}).get("properties") or {})
+            st_spec = props.get("status") if isinstance(props.get("status"), dict) else {}
+            enum_vals = st_spec.get("enum") if isinstance(st_spec.get("enum"), list) else []
+            for preferred in ("with_person", "escalated", "human_review", "open", "pending"):
+                if preferred in enum_vals:
+                    return preferred
+    return "open"
+
+
 def build_safe_fallback_release(
     *,
     product_root: Path,
@@ -166,12 +182,14 @@ def build_safe_fallback_release(
     store: StateStore,
     author_name: str = "trp2-delivery-bot",
     author_email: str = "trp2-delivery-bot@users.noreply.github.com",
+    reason_note: str | None = None,
 ) -> dict[str, Any]:
     """Replace app/handler.py with deterministic zero-money human-escalation fallback, commit, and log 'fallback'."""
     started_at = utc_now_iso()
     t0 = time.monotonic()
     version = str(mold["version"])
     product_id = str(mold["product_id"])
+    fallback_status = _resolve_fallback_status_from_mold(mold)
 
     # Re-ensure pristine SDK files (so ReleaseGate / SDK integrity is guaranteed 100% clean)
     copy_sdk_to_product(product_root)
@@ -180,12 +198,13 @@ def build_safe_fallback_release(
         raise RuntimeError(f"Safe fallback SDK integrity failure: {mismatches}")
 
     (product_root / "app" / "handler.py").write_text(_FALLBACK_HANDLER_CODE, encoding="utf-8")
+    why_line = reason_note or "Examiner gate did not pass after bounded repair rounds."
     (product_root / "FALLBACK_NOTICE.md").write_text(
         f"# Safe Fallback Release (`v{version}`)\n\n"
         f"- **Run:** `{run_id}`\n"
         f"- **Order:** `{order_id}`\n"
-        f"- **Reason:** Examiner gate did not pass after bounded repair rounds.\n"
-        f"- **Behavior:** Every request is escalated to a human (`with_person`) with **zero money movement**.\n",
+        f"- **Reason:** {why_line}\n"
+        f"- **Behavior:** Every request is handed to a person (status `{fallback_status}`) with **zero money movement**.\n",
         encoding="utf-8",
     )
 

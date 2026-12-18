@@ -430,24 +430,45 @@ class DeterministicScaffolder:
             "from app.server import ProductContext\n"
             "from app.state_client import ProductStateClient\n\n\n"
             "class _SmokeWorld:\n"
-            "    def __init__(self, samples: dict[str, Any]) -> None:\n"
+            "    def __init__(self, samples: dict[str, Any], app_tools: list[dict[str, Any]]) -> None:\n"
             "        self.samples = samples\n"
+            "        self.schemas = {str(t.get('name')): t for t in app_tools if isinstance(t, dict) and t.get('name')}\n"
             "        self.calls: list[tuple[str, dict[str, Any]]] = []\n\n"
             "    async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:\n"
             "        self.calls.append((name, dict(args)))\n"
             "        for k, v in args.items():\n"
             "            if k.endswith('_id') and (v is None or str(v).strip() == ''):\n"
             "                raise RuntimeError(f'Empty identifier {k!r} passed to {name}')\n"
+            "        if 'channel' in args and str(args['channel']).startswith('#'):\n"
+            "            raise RuntimeError(f'Channel must not start with # in {name}: {args[\"channel\"]!r}')\n"
+            "        schema = self.schemas.get(name)\n"
+            "        if isinstance(schema, dict):\n"
+            "            in_s = schema.get('inputSchema') or {}\n"
+            "            for req_k in (in_s.get('required') or []):\n"
+            "                if req_k not in args or args[req_k] is None:\n"
+            "                    raise RuntimeError(f'Missing required arg {req_k!r} for {name}')\n"
+            "            props = in_s.get('properties') or {}\n"
+            "            for pk, pv in props.items():\n"
+            "                if pk in args and isinstance(pv, dict) and isinstance(pv.get('enum'), list) and pv['enum']:\n"
+            "                    if args[pk] not in pv['enum']:\n"
+            "                        raise RuntimeError(f'Invalid enum {pk}={args[pk]!r} for {name}; allowed={pv[\"enum\"]}')\n"
             "        rec = self.samples.get(name)\n"
             "        if isinstance(rec, dict) and isinstance(rec.get('response_sample'), dict):\n"
             "            return json.loads(json.dumps(rec['response_sample']))\n"
             "        if 'approval' in name:\n"
             "            return {'approval_id': 'AP-SMOKE-1', 'status': 'pending'}\n"
+            "        if name in ('orders_get', 'payments_get_order'):\n"
+            "            return {'order_id': args.get('order_id', 'O-SM'), 'customer': 'c1', 'total': 1500, 'paid': 1500, 'remaining': 1500, 'delivered_on': '2026-03-05', 'delivered_at': '2026-03-05T10:00:00', 'tz': 'UTC', 'lines': {'L1': {'paid': 1500, 'remaining': 1500}}}\n"
+            "        if name == 'payments_get':\n"
+            "            return {'order_id': args.get('order_id', 'O-SM'), 'paid': 1500, 'refunded': 0, 'credited': 0, 'remaining': 1500}\n"
+            "        if name == 'helpdesk_get_ticket':\n"
+            "            return {'ticket_id': args.get('ticket_id', 'TK-SM'), 'text': 'General question about my order', 'ticket': {'customer': 'c1', 'order_id': 'O-SM', 'status': 'open'}, 'merged_into': ''}\n"
             "        return {'ok': True}\n\n\n"
             "def _make_ctx(tmp_path: Path) -> ProductContext:\n"
             "    mold_files = sorted((Path(__file__).resolve().parent.parent / 'mold').glob('v*.json'))\n"
             "    mold = json.loads(mold_files[-1].read_text(encoding='utf-8'))\n"
             "    samples = ((mold.get('practice_samples') or {}).get('samples') or {})\n"
+            "    app_tools = ((mold.get('world_tools') or {}).get('app_tools') or [])\n"
             "    state = ProductStateClient(tmp_path / 'smoke.sqlite', run_id='smoke', product_id=str(mold['product_id']))\n"
             "    return ProductContext(\n"
             "        product_id=str(mold['product_id']),\n"
@@ -455,7 +476,7 @@ class DeterministicScaffolder:
             "        version=str(mold['version']),\n"
             "        commit_sha='smoke',\n"
             "        mold=mold,\n"
-            "        world=_SmokeWorld(samples),  # type: ignore[arg-type]\n"
+            "        world=_SmokeWorld(samples, app_tools),  # type: ignore[arg-type]\n"
             "        state=state,\n"
             "    )\n\n\n"
             "def test_sdk_smoke_schedule_and_sample_deliver(tmp_path: Path) -> None:\n"
@@ -634,9 +655,11 @@ EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
    - IMPLEMENT EVERY SINGLE RULE in `mold["rules"]` completely and deterministically! NEVER write generic placeholders or skip rules (especially fee deductions, caps, and escalations). NEVER silently swallow exceptions with `except Exception: pass` around parsing!
 3. `handle_deliver(event, ctx)` receives:
    `event = {"product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str, "policy_version": str, "payload": dict}`
-   - `event["kind"]` is the domain event type (e.g. `"ticket.created"`, `"ticket.updated"`, `"schedule.daily_summary"` — NEVER literally `"deliver"`!).
-   - If `kind.startswith("schedule.")`, return `{"status": "handled", "served_by_version": ctx.version, "summary": f"acknowledged {kind}"}`.
+   - `event["kind"]` is the domain event type (e.g. `"ticket.created"`, `"schedule.packing_report"`, `"schedule.daily_summary"` — NEVER literally `"deliver"`!).
+   - If `kind.startswith("schedule.")`: check if `mold["rules"]` or `world_tools` defines a matching scheduled-job tool (for example, `kitchen_file_packing_report` for `schedule.packing_report` using `payload.get("week")` and idempotency key `ctx.make_idempotency_key("schedule", kind, str(payload.get("week") or event["request_id"]))`). Execute it idempotently if applicable and return `{"status": "handled", "served_by_version": ctx.version, "summary": ...}`!
    - Otherwise, read fields from `payload = event.get("payload") or {}` (e.g. `payload.get("ticket_id")`, `payload.get("order_id")`) and time from `event["virtual_now"]` (NO `ctx.virtual_now`!).
+   - STRICT `deliver_status` SEMANTICS: return `"handled"` for ALL completed tickets — INCLUDING declines, allergen blocks, escalations, missing-info/photo requests, and merges! Return `"deferred"` ONLY when waiting on an async `teamchat_request_approval` webhook! NEVER return `"rejected"` for business-rule declines/escalations!
+   - STRICT STATUS ENUM COMPLIANCE: inspect `helpdesk_set_status` / `helpdesk_set_ticket_status` `props.status.enum` in `mold["world_tools"]["app_tools"]` and ONLY pass status strings that exist in that exact enum (e.g. if enum is `["open", "pending", "solved", "closed"]`, use `"pending"` when waiting on customer info/photo, `"open"` when escalating/deferring to a person, `"solved"` when resolved, NEVER `"with_person"` or `"waiting_on_customer"`!).
    - Read live Mold settings from `ctx.mold` (`ctx.mold["world_tools"]["app_tool_names"]`, `ctx.mold["approval"]`, `ctx.mold["reply_style"]`, etc. — note `app_tools` lives under `ctx.mold["world_tools"]`, NOT top-level `ctx.mold["app_tools"]`!).
 4. `handle_webhook(event, ctx)` receives:
    `event = {"outbox_id": int, "webhook_id": str, "event_type": str, "payload": {"type": str, "data": dict}}`
@@ -654,13 +677,15 @@ EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
    AND for calendar-day differences, ALWAYS use `ctx.days_between(start_date_or_iso, event["virtual_now"])` (SYNC, returns `int | None`, timezone-aware using `ctx.mold["timezone"]`, day 0 = delivery day)! NEVER subtract a naive `YYYY-MM-DD` `datetime` from an aware `...Z` `datetime` (that raises `TypeError`!).
 7. ONLY `await ctx.world.call_tool(tool_name, args_dict)` is ASYNC!
    - Use ONLY exact tool names & parameter names listed in `mold["world_tools"]["app_tools"]` (NEVER invent names like `slack_request_approval`!).
-   - READ `mold["practice_samples"]` CAREFULLY and match its EXACT JSON field names (e.g., if `practice_samples` shows `"paid"`, `"remaining"`, `"gift"`, `"parts"`, `"delivered_on"`, `"count"`, use those EXACT keys — NEVER invent `"price"` or `"is_gift"`!).
+   - Fetch ALL relevant read-only records when those tools exist in `world_tools`: e.g. `helpdesk_get_ticket`, `orders_get` (or `payments_get_order`), `payments_get` (for paid/refunded/credited/remaining), `orders_get_subscription` (if subscription_id exists), and `kitchen_get_cutoffs` (if cutoffs apply).
+   - Handle BOTH order-level `total`/`paid`/`remaining` AND `lines` dict/list (`{"L1": {...}, "SHIP": {...}}` or `[{...}]`) so money arithmetic works whether `orders_get` returns line items OR order-level totals!
+   - READ `mold["practice_samples"]` CAREFULLY and match its EXACT JSON field names.
    - Defensively unwrap optional wrappers:
      * ticket text: `raw_text = tk.get("text") or (tk.get("ticket") or {}).get("text") or ""`
      * ticket meta: `tk_meta = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else tk`
      * order object: `order = od.get("order") if isinstance(od.get("order"), dict) else od`
-     * order lines: handle BOTH dict `{"L1": {...}, "SHIP": {...}}` AND list `[{...}]`! Separate item line(s) from `"SHIP"` line.
-   - NEVER call any `*_get_*` tool with an empty/None ID! If `order_id` is empty/None on the event payload, check `tk_meta.get("order_id")`, parse any order ID from `clean_text`, or call a `*_find_*` lookup tool with customer/email if available; if still not found, follow the Mold's identification/escalation rule (e.g., ask customer and set `waiting_on_customer`) instead of calling `*_get_order("")`!
+   - NEVER wrap mutating world calls (`payments_refund`, `payments_issue_credit`, `teamchat_request_approval`, `helpdesk_reply`, `helpdesk_set_status`, `subscription_*`, `orders_update_address`, `kitchen_file_packing_report`) in bare `except Exception: pass`! Let unexpected tool errors surface (except known domain errors you explicitly handle, like `ticket_merged` or `out_of_stock` or `exceeds_remaining`).
+   - NEVER call any `*_get_*` tool with an empty/None ID! If `order_id` is empty/None on the event payload, check `tk_meta.get("order_id")`, parse any order ID from `clean_text`, or call a `*_find_*` / `orders_search` lookup tool with customer/email if available.
    - Use `ctx.make_idempotency_key(op, entity_id, sub_id=None)` for ALL mutating calls (NEVER include `request_id` or `ctx.version`).
 8. EXACT ARITHMETIC & SAFETY:
    - Use `Decimal` (`ROUND_HALF_UP`) or exact integer cents (`money_unit`), NEVER floats for money.
@@ -767,7 +792,7 @@ class BuiltinCoder:
                     messages=[{"role": "user", "content": user_prompt}],
                     tools=None,
                     json_mode=False,
-                    max_tokens=8192,
+                    max_tokens=12000,
                     temperature=0.0,
                     run_id=run_id,
                     order_id=order_id,
@@ -809,8 +834,8 @@ class BuiltinCoder:
         last_provider = "unknown"
         last_model = "unknown"
 
-        def _read_existing(rel: str, limit: int = 7500) -> str:
-            r = sandbox.read_file(rel, 1, 500)
+        def _read_existing(rel: str, limit: int = 12000) -> str:
+            r = sandbox.read_file(rel, 1, 600)
             if not r.get("ok"):
                 return ""
             lines = [re.sub(r"^\d+:\s?", "", ln) for ln in str(r.get("content") or "").splitlines()]
@@ -822,9 +847,9 @@ class BuiltinCoder:
                 f"Output ONLY the modified file(s) using `=== FILE: <path> ===` fenced python blocks.\n\n"
                 f"FAILED VERDICTS:\n{json.dumps(verdicts, indent=2, ensure_ascii=False)}\n\n"
                 f"MOLD RULES, TOOLS & PRACTICE SAMPLES:\n{json.dumps({'version': compact_mold['version'], 'rules': compact_mold['rules'], 'approval': compact_mold['approval'], 'reply_style': compact_mold['reply_style'], 'change_diff': compact_mold['change_diff'], 'world_tools': compact_mold['world_tools'], 'practice_samples': compact_mold.get('practice_samples')}, ensure_ascii=False)}\n\n"
-                f"CURRENT app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 4500)}\n```\n\n"
-                f"CURRENT app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 9000)}\n```\n\n"
-                f"CURRENT app/handler.py:\n```python\n{_read_existing('app/handler.py', 9000)}\n```\n"
+                f"CURRENT app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 8000)}\n```\n\n"
+                f"CURRENT app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 12000)}\n```\n\n"
+                f"CURRENT app/handler.py:\n```python\n{_read_existing('app/handler.py', 12000)}\n```\n"
             )
             bundle, last_provider, last_model = await self._generate_files(
                 user_prompt=repair_prompt,
@@ -869,16 +894,17 @@ class BuiltinCoder:
                 "approval": compact_mold["approval"],
                 "reply_style": compact_mold["reply_style"],
                 "side_effect_order": compact_mold["side_effect_order"],
+                "rules": compact_mold["rules"],
                 "world_tools": compact_mold["world_tools"],
                 "practice_samples": compact_mold.get("practice_samples"),
                 "change_diff": compact_mold.get("change_diff"),
             }
             step2_prompt = (
-                f"Write complete `app/handler.py` (calling `app/policy_engine.py` & `app/extractor.py`, handling ALL non-schedule deliver kinds like `ticket.created` and `approval.decided` webhooks) "
+                f"Write complete `app/handler.py` (calling `app/policy_engine.py` & `app/extractor.py`, handling ALL deliver kinds including `ticket.created` and `schedule.*`, and `approval.decided` webhooks) "
                 f"and `tests/test_product_unit.py` (testing policy math + async `handle_deliver` & `handle_webhook`) for v{version}.\n\n"
                 f"MOLD SUMMARY:\n{json.dumps(step2_mold, ensure_ascii=False)}\n\n"
-                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 9000)}\n```\n\n"
-                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 5000)}\n```\n"
+                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 12000)}\n```\n\n"
+                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 8000)}\n```\n"
             )
             if is_update:
                 step2_prompt += f"\nEXISTING app/handler.py:\n```python\n{existing_hn}\n```\n"
@@ -902,10 +928,10 @@ class BuiltinCoder:
                 f"Unit tests failed (fix attempt {fix_idx}). Return ONLY the fixed file(s) with `=== FILE: <path> ===` (do NOT weaken tests/test_sdk_smoke.py!).\n\n"
                 f"PYTEST STDOUT:\n{str(check.get('stdout') or '')[-2500:]}\n"
                 f"PYTEST STDERR:\n{str(check.get('stderr') or '')[-1000:]}\n\n"
-                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 3000)}\n```\n\n"
-                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 4500)}\n```\n\n"
-                f"app/handler.py:\n```python\n{_read_existing('app/handler.py', 4500)}\n```\n\n"
-                f"tests/test_product_unit.py:\n```python\n{_read_existing('tests/test_product_unit.py', 2500)}\n```\n"
+                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 5000)}\n```\n\n"
+                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 8000)}\n```\n\n"
+                f"app/handler.py:\n```python\n{_read_existing('app/handler.py', 8000)}\n```\n\n"
+                f"tests/test_product_unit.py:\n```python\n{_read_existing('tests/test_product_unit.py', 4500)}\n```\n"
             )
             bf, last_provider, last_model = await self._generate_files(
                 user_prompt=fix_prompt,

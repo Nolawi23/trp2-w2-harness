@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -16,6 +18,29 @@ from harness.redaction import redact_data, redact_string, sanitize_relay_output
 from harness.storage import StateStore
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_sent_wall_ms(item: dict[str, Any]) -> int | None:
+    """Extract delivery sent_wall_ms (int ms since epoch) from Relay envelope."""
+    raw_ms = item.get("sent_wall_ms")
+    if isinstance(raw_ms, (int, float)) and raw_ms > 0:
+        return int(raw_ms)
+    sent_at = item.get("sent_at")
+    if isinstance(sent_at, str) and sent_at.strip():
+        try:
+            iso = sent_at.strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            pass
+    deadline_ms = item.get("deadline_ms")
+    if isinstance(deadline_ms, (int, float)) and deadline_ms > 60_000:
+        return int(deadline_ms) - 60_000
+    return None
 
 
 def _case_insensitive_header(headers: Any, target: str) -> str | None:
@@ -231,6 +256,8 @@ class RelayWorker:
             logger.warning("Skipping Relay item without message_id: %s", redacted_item)
             return True
 
+        # Capture wall-clock receipt timestamp immediately before dispatch (A4 + Addendum #2)
+        item = {**item, "_receipt_wall_ms": int(time.time() * 1000)}
         # Dispatch FIRST (0ms delay), and send endpoint_inbox_ack concurrently in background
         # so fast 5s-deadline calls (health/describe/order_status) never burn a serial RTT on ack!
         self._spawn_dispatch(item)
@@ -327,7 +354,18 @@ class RelayWorker:
                 env_run_id = item.get("run_id")
                 if isinstance(env_run_id, str) and env_run_id.strip():
                     arguments = {**arguments, "run_id": env_run_id.strip()}
-            return await self.front_door.dispatch_call(tool_name, arguments)
+            sent_wall_ms = _extract_sent_wall_ms(item)
+            receipt_wall_ms = (
+                int(item["_receipt_wall_ms"])
+                if isinstance(item.get("_receipt_wall_ms"), (int, float))
+                else int(time.time() * 1000)
+            )
+            return await self.front_door.dispatch_call(
+                tool_name,
+                arguments,
+                sent_wall_ms=sent_wall_ms,
+                receipt_wall_ms=receipt_wall_ms,
+            )
 
         if kind == "health":
             tool_name, arguments = extract_call_request(item)
