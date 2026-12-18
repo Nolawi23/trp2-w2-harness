@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +18,7 @@ from harness.builder_sandbox import BuilderToolSandbox, BuiltinCoder, Determinis
 from harness.config import HarnessConfig
 from harness.contract_worker import bump_release_version
 from harness.discovery_mold import (
+    DEFAULT_DISCOVERY_CALL_CAP,
     DiscoveryBundle,
     build_fallback_mold,
     render_mold_markdown,
@@ -30,7 +33,8 @@ from harness.practice_probe import run_practice_probe
 from harness.process_manager import ProductProcessManager
 from harness.redaction import redact_data, redact_string
 from harness.safe_fallback import build_safe_fallback_release
-from harness.storage import StateStore, utc_now_iso
+from harness.mcp_client import MCPError
+from harness.storage import StateStore, _safe_filename, utc_now_iso
 from harness.world_client import ClientFactory, WorldMCPClient, is_real_world_url
 
 logger = logging.getLogger(__name__)
@@ -38,6 +42,46 @@ logger = logging.getLogger(__name__)
 # C1 Q3.2: 60-minute build cap, always clamped below world.expires_at - 300s
 DEFAULT_BUILD_CAP_S = 3600.0
 EXPIRY_SAFETY_MARGIN_S = 300.0
+
+# World-outage resilience (C1, 18 Dec): never fail an order because the run's world is slow to answer.
+# Keep retrying discovery until there is only just enough time left for Phase 2 (~47 min observed) plus a short build.
+PHASE2_RESERVE_S = 55 * 60.0
+MIN_BUILD_S = 10 * 60.0
+WORLD_WAIT_DEFAULT_S = 30 * 60.0
+WORLD_WAIT_BACKOFF_S: tuple[float, ...] = (10.0, 20.0, 30.0, 60.0)
+_MCP_5XX_RE = re.compile(r"MCP HTTP 5\d\d")
+
+
+def _parse_expires_epoch(world: dict[str, Any]) -> float | None:
+    raw = str((world or {}).get("expires_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _world_wait_until_epoch(world: dict[str, Any], *, now: float | None = None) -> float:
+    """Latest wall-clock time (epoch s) to keep waiting for an unresponsive world."""
+    now = time.time() if now is None else now
+    exp = _parse_expires_epoch(world)
+    if exp is None:
+        return now + WORLD_WAIT_DEFAULT_S
+    return exp - PHASE2_RESERVE_S - MIN_BUILD_S
+
+
+def _is_transient_world_error(exc: BaseException) -> bool:
+    """Timeouts, connection errors and HTTP 5xx from the world are outages, not order failures."""
+    if isinstance(exc, (httpx.TransportError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, MCPError) and _MCP_5XX_RE.search(str(exc)):
+        return True
+    return False
 
 
 def _compute_build_deadline_s(world: dict[str, Any], cap_s: float = DEFAULT_BUILD_CAP_S) -> float:
@@ -122,6 +166,7 @@ class AutonomousOrderWorker:
         self._molds: dict[str, dict[str, Any]] = {}
         self._world_clients: dict[str, WorldMCPClient] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._world_wait_backoff_s: tuple[float, ...] = WORLD_WAIT_BACKOFF_S
 
         # Wire FrontDoor live traffic + webhook drain to ProductProcessManager
         self.front_door.set_deliver_handler(self.process_manager.route_deliver)
@@ -135,6 +180,157 @@ class AutonomousOrderWorker:
             await wc.aclose()
         self._world_clients.clear()
         await self.gateway.aclose()
+
+    # ---- World-outage resilience & restart resume (C1, 18 Dec) ----
+    def _pending_order_path(self, order_id: str, run_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{run_id}-{order_id}")
+        return self.store.db_path.parent / f"pending-autonomous-{safe}.json"
+
+    def _save_pending_order(self, payload: dict[str, Any]) -> None:
+        """Persist the order (incl. short-lived world tokens) so a restart can resume it. File mode 0600, under gitignored state/."""
+        try:
+            path = self._pending_order_path(str(payload["order_id"]), str(payload["run_id"]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.chmod(path, 0o600)
+        except Exception as exc:
+            logger.warning("Could not save pending order (resume disabled for it): %s", type(exc).__name__)
+
+    def _clear_pending_order(self, order_id: str, run_id: str) -> None:
+        try:
+            self._pending_order_path(order_id, run_id).unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("Could not clear pending order file: %s", type(exc).__name__)
+
+    def _discovery_cap(self, run_id: str, order_id: str) -> int:
+        """55 minus ask_person calls already logged for this order (so a resumed order never exceeds the cap)."""
+        prior = 0
+        path = self.store.conversations_dir / f"{_safe_filename(run_id, fallback='synthetic')}.jsonl"
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("kind") == "ask_person" and rec.get("order_id") == order_id:
+                    prior += 1
+        return max(0, DEFAULT_DISCOVERY_CALL_CAP - prior)
+
+    async def _discover_with_wait(
+        self,
+        world_client: WorldMCPClient,
+        *,
+        run_id: str,
+        order_id: str,
+        world: dict[str, Any],
+    ) -> Any:
+        """discover_tools(), retrying world outages until only Phase 2 + a short build fit before world expiry."""
+        wait_until = _world_wait_until_epoch(world)
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                discovered = await world_client.discover_tools()
+                if attempt > 1:
+                    logger.info("World answered after %d attempts; continuing order %s", attempt, order_id)
+                    self.store.append_ledger_log(
+                        run_id=run_id,
+                        order_id=order_id,
+                        stage="waiting_for_world",
+                        status="ok",
+                        details={"attempts": attempt},
+                    )
+                return discovered
+            except Exception as exc:
+                if not _is_transient_world_error(exc):
+                    raise
+                remaining = wait_until - time.time()
+                if remaining <= 0:
+                    logger.error(
+                        "World still not answering for order %s after %d attempts; no time left before Phase 2 reserve",
+                        order_id,
+                        attempt,
+                    )
+                    raise
+                backoff = self._world_wait_backoff_s
+                delay = min(backoff[min(attempt - 1, len(backoff) - 1)], max(0.0, remaining))
+                logger.warning(
+                    "World not answering (%s) for order %s, attempt %d; retrying in %.0f s (will keep trying %.0f more min)",
+                    type(exc).__name__,
+                    order_id,
+                    attempt,
+                    delay,
+                    remaining / 60.0,
+                )
+                self.store.update_order_status(
+                    order_id,
+                    run_id=run_id,
+                    state="discovering",
+                    stage="waiting_for_world",
+                    note=f"World not answering ({type(exc).__name__}); attempt {attempt}, retrying",
+                )
+                self.store.append_ledger_log(
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage="waiting_for_world",
+                    status="retry",
+                    details={
+                        "attempt": attempt,
+                        "exception_type": type(exc).__name__,
+                        "next_delay_s": round(delay, 1),
+                        "minutes_left_to_wait": round(remaining / 60.0, 1),
+                    },
+                )
+                await asyncio.sleep(delay)
+
+    async def resume_pending_orders(self) -> list[str]:
+        """On startup: resume orders saved before a crash/restart whose world still has time for Phase 2."""
+        resumed: list[str] = []
+        state_dir = self.store.db_path.parent
+        if not state_dir.exists():
+            return resumed
+        for path in sorted(state_dir.glob("pending-autonomous-*.json")):
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                order_id = str(saved["order_id"])
+                run_id = str(saved["run_id"])
+                world = dict(saved.get("world") or {})
+            except Exception as exc:
+                logger.warning("Skipping unreadable pending order file %s: %s", path.name, type(exc).__name__)
+                continue
+            rec = self.store.get_order(order_id, run_id=run_id)
+            if rec is not None and rec.state == "live":
+                self._clear_pending_order(order_id, run_id)
+                continue
+            if _parse_expires_epoch(world) is not None and time.time() >= _world_wait_until_epoch(world):
+                logger.warning(
+                    "Not resuming order %s (run %s): too close to world expiry for Phase 2", order_id, run_id
+                )
+                continue
+            logger.info("Resuming order %s (run %s, kind=%s)", order_id, run_id, saved.get("kind"))
+            self.store.append_ledger_log(
+                run_id=run_id,
+                order_id=order_id,
+                stage="resume_order",
+                status="ok",
+                details={"kind": saved.get("kind"), "prior_state": rec.state if rec else None},
+            )
+            resumed.append(order_id)
+            self.front_door._track_task(
+                self.process_order(
+                    order_id=order_id,
+                    run_id=run_id,
+                    kind=str(saved["kind"]),
+                    product_id=str(saved["product_id"]),
+                    client_name=str(saved["client_name"]),
+                    request_text=str(saved["request_text"]),
+                    virtual_now=str(saved["virtual_now"]),
+                    world=world,
+                )
+            )
+        return resumed
 
     async def process_order(
         self,
@@ -187,6 +383,19 @@ class AutonomousOrderWorker:
             client_factory=self._world_client_factory,
         )
         self._world_clients[f"{run_id}:{order_id}"] = world_client
+        self._save_pending_order(
+            {
+                "order_id": order_id,
+                "run_id": run_id,
+                "kind": kind,
+                "product_id": product_id,
+                "client_name": client_name,
+                "request_text": request_text,
+                "virtual_now": virtual_now,
+                "world": dict(world or {}),
+                "saved_at": utc_now_iso(),
+            }
+        )
         self.front_door.set_webhook_callback(
             lambda: self._drain_webhooks_safe(run_id=run_id, product_id=product_id)
         )
@@ -202,7 +411,9 @@ class AutonomousOrderWorker:
                 stage="discovery",
                 note=f"Discovering world tools & policy for {product_id} v{target_version}",
             )
-            discovered = await world_client.discover_tools()
+            discovered = await self._discover_with_wait(
+                world_client, run_id=run_id, order_id=order_id, world=world
+            )
             if is_change and product_id in self._bundles:
                 bundle = self._bundles[product_id]
             else:
@@ -217,6 +428,7 @@ class AutonomousOrderWorker:
                     request_text=request_text,
                     virtual_now=virtual_now,
                     question_bank_path=self.config.question_bank_path,
+                    max_questions=self._discovery_cap(run_id, order_id),
                 )
                 # C1 Step 4: PRACTICE PROBE — call read-only service tools on PRACTICE copy (factory_token ONLY)
                 self.store.update_order_status(
@@ -542,6 +754,7 @@ class AutonomousOrderWorker:
                 note=f"{'Fallback' if is_fallback_release else 'Live'} v{target_version} ({cur_sha[:8]})",
                 release=target_version,
             )
+            self._clear_pending_order(order_id, run_id)
             self.store.append_ledger_log(
                 run_id=run_id,
                 order_id=order_id,

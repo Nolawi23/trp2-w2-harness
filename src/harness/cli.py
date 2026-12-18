@@ -167,6 +167,7 @@ async def _run_worker(
                 allow_pre_friday_github=allow_pre_friday_github,
             )
             front_door.order_runner = auto_worker
+            await auto_worker.resume_pending_orders()
             active_worker = auto_worker
 
     worker = RelayWorker(config, store, front_door, relay_key=relay_key)
