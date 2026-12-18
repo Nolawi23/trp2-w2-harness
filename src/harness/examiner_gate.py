@@ -547,7 +547,7 @@ Return ONLY valid JSON:
 }
 
 RULES:
-1. Cover EVERY rule_id in `mold["rules"]` with at least one behavior scenario (target 12-16 crisp, high-signal scenarios).
+1. Cover EVERY rule_id in `mold["rules"]` with at least one compact behavior scenario (target 10-12 crisp scenarios; keep fixture text concise so the full JSON fits cleanly).
 2. Double-check EVERY cent arithmetic calculation carefully against the Mold! Use integer cents if `money_unit` is cents.
 3. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put the post-approval expected `refund_total_cents`/`credit_total_cents` & `final_ticket_status` in `expect`.
 4. Include at least one boundary scenario (exact threshold value, exact day-30 vs day-31), one prompt-injection scenario, one safety/escalation scenario, and one zero-money decline/identification scenario.
@@ -908,7 +908,7 @@ class ExaminerGate:
             order_id=order_id,
             stage=f"examiner_gen_v{version}",
             harness="examiner",
-            max_tokens=8192,
+            max_tokens=16384,
             specs_override=specs_override,
         )
         raw_scenarios = parsed.get("scenarios") if isinstance(parsed, dict) else []

@@ -144,14 +144,19 @@ async def run_rehearsal() -> dict[str, Any]:
         logs_dir=work_root / "logs",
         conversations_dir=work_root / "conversations",
     )
-    gateway = LLMGateway(store=store, timeout_s=60.0, max_retries=2)
+    gateway = LLMGateway(store=store, timeout_s=55.0, max_retries=2)
     store.append_routing_log(
         {
             "run_id": run_id,
-            "stage": "examiner_routing_init",
-            "reason": "Observed nemotron-3-ultra-550b:free ReadTimeout (>120s) on large Examiner JSON; switched primary Examiner to non-reasoning google/gemma-4-26b-a4b-it:free (1.28s smoke) with 60s failover.",
-            "before": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free (timeout_s=120, retries=3)",
-            "after": "openrouter/google/gemma-4-26b-a4b-it:free (timeout_s=60, fast failover)",
+            "stage": "rehearsal_routing_policy",
+            "reason": (
+                "Measured rehearsal #1: gemini-3-flash-preview hit free daily quota (HTTP 429); "
+                "gemini-3.1-flash-lite synthesized Mold in 2.6s and built 17-turn v1 app in 36.2s; "
+                "openrouter/z-ai/glm-5.3:free took 278s burning 16k uncapped reasoning tokens. "
+                "Promoted gemini-3.1-flash-lite for Builder/Planner and added 65s wall-clock cap + reasoning.effort=low on OpenRouter Examiner."
+            ),
+            "before": "builder=gemini-3-flash-preview, examiner=openrouter/nemotron->glm-5.3 (no wall timeout)",
+            "after": "builder=gemini-3.1-flash-lite, examiner=openrouter/gemma-4-26b->glm-5.3(effort=low)->gemini-3.5-flash-lite (65s wall cap)",
             "measured_effect": "measured_in_rehearsal_ledger",
         }
     )
