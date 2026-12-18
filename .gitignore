@@ -27,6 +27,10 @@ dist/
 state/
 logs/
 dev-logs/
+holdouts/
+products/
+releases/
+tmp/
 rehearsal-halden/
 notes/
 .DS_Store
