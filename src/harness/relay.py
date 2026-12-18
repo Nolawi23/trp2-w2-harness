@@ -231,23 +231,31 @@ class RelayWorker:
             logger.warning("Skipping Relay item without message_id: %s", redacted_item)
             return True
 
-        # Ack promptly so the item is not unnecessarily re-offered while executing.
-        try:
-            await self.relay_client.call_tool(
-                "endpoint_inbox_ack",
-                {"message_id": message_id},
-                retry_on_404=True,
-            )
-        except Exception as exc:
-            logger.warning(
-                "endpoint_inbox_ack failed for message_id=%s: %s",
-                message_id,
-                redact_string(str(exc)),
-            )
-
-        # Dispatch concurrently so poll loop returns immediately for burst deliveries.
+        # Dispatch FIRST (0ms delay), and send endpoint_inbox_ack concurrently in background
+        # so fast 5s-deadline calls (health/describe/order_status) never burn a serial RTT on ack!
         self._spawn_dispatch(item)
+        self._spawn_ack(message_id)
         return True
+
+    def _spawn_ack(self, message_id: str) -> asyncio.Task[None]:
+        async def _do_ack() -> None:
+            try:
+                await self.relay_client.call_tool(
+                    "endpoint_inbox_ack",
+                    {"message_id": message_id},
+                    retry_on_404=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "endpoint_inbox_ack failed for message_id=%s: %s",
+                    message_id,
+                    redact_string(str(exc)),
+                )
+
+        task = asyncio.create_task(_do_ack())
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+        return task
 
     async def handle_item(self, item: dict[str, Any]) -> dict[str, Any]:
         """Process one Relay item with message_id deduplication and reply via endpoint_reply."""
