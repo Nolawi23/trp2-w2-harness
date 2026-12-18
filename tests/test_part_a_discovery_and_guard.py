@@ -47,10 +47,10 @@ def _make_store(tmp_path: Path) -> StateStore:
 
 def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
     bank, bg_lines = load_question_bank_config(BANK_PATH)
-    assert len(bank) == 41
+    assert len(bank) == 43
     assert len(bg_lines) == 3
     by_persona = Counter(item["persona"] for item in bank)
-    assert dict(by_persona) == {"aoife": 12, "roisin": 10, "declan": 10, "tomas": 9}
+    assert dict(by_persona) == {"aoife": 13, "roisin": 10, "declan": 10, "tomas": 10}
 
     assert bank[0]["question"] == "Which refunds need your approval?"
     assert bank[1]["question"] == "Where do we ask for your approval?"
@@ -68,8 +68,14 @@ def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
         seen_topics.add(key)
 
     by_topic = {item["topic"]: item for item in bank}
+    assert by_topic["gift_card_orders"]["question"] == "Are there special rules for gift card orders?"
+    assert by_topic["final_sale_orders"]["question"] == "Are there special rules for final sale orders?"
+    assert by_topic["missing_details"]["question"] == "What if a customer doesn't give their order number?"
+    assert by_topic["office_address_change"]["question"] == "Can office accounts change their delivery address?"
+    assert by_topic["office_meal_swaps"]["question"] == "Can office accounts swap meals?"
     for no_fu in ("approval_which_refunds", "approval_channel", "packing_cutoffs", "missing_and_spoiled", "reply_signature"):
         assert by_topic[no_fu].get("allow_followup") is False
+    assert [q["topic"] for q in bank[-3:]] == ["packing_cutoffs", "missing_and_spoiled", "reply_signature"]
 
     # C1 #4 & #5: templates are single-question, approval template deleted, _DEFLECTION_RE has no Larkspur strings
     ch_fu = _build_detail_followup("aoife", "chan", "Post requests in the #accounts channel.")
@@ -246,8 +252,8 @@ def test_c1_slot_reservation_asks_all_41_primaries_when_every_reply_novel(tmp_pa
             )
             primaries = [q for q in bundle.qa if str(q.get("source", "")).startswith("bank:")]
             followups = [q for q in bundle.qa if str(q.get("source", "")).startswith("followup:")]
-            assert len(primaries) == 41, f"Expected all 41 primaries, got {len(primaries)}"
-            assert len(followups) == 14
+            assert len(primaries) == 43, f"Expected all 43 primaries, got {len(primaries)}"
+            assert len(followups) == 12
             assert len(wc.calls) == 55
             assert len(bundle.qa) <= 55
         finally:
@@ -340,6 +346,197 @@ def test_c1_ask_person_retries_once_on_5xx_or_timeout_and_counts_both_attempts(t
             disc = next(r for r in ledger if r.get("stage") == "discovery")
             assert disc["details"]["total_ask_calls"] == 5
             assert disc["details"]["questions_asked"] == 2
+        finally:
+            await gw.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_c1_polish_retry_reservation_deferred_end_pass_and_no_followup_retry(tmp_path: Path) -> None:
+    """C1 final polish #2:
+    (a) failures near cap never cut a later primary;
+    (b) deferred retry_later topic is re-asked at the end when budget remains;
+    (c) failed follow-up is never retried.
+    """
+    store = _make_store(tmp_path)
+
+    async def _run() -> None:
+        gw = LLMGateway(store=store, environ={})
+        discovered = DiscoveredWorldTools(factory_tools=[{"name": "view"}, {"name": "ask_person"}], app_tools=[])
+        try:
+            # (a) 3 primaries, cap=3: primary #1 fails with 503 -> must NOT retry immediately (would cut #3);
+            # primaries #2 and #3 both succeed!
+            bank_a = tmp_path / "bank_a.yaml"
+            bank_a.write_text(
+                "questions:\n"
+                "  - persona: aoife\n"
+                "    topic: p1\n"
+                '    question: "First primary?"\n'
+                "    why: a\n"
+                "    allow_followup: false\n"
+                "  - persona: declan\n"
+                "    topic: p2\n"
+                '    question: "Second primary?"\n'
+                "    why: b\n"
+                "    allow_followup: false\n"
+                "  - persona: roisin\n"
+                "    topic: p3\n"
+                '    question: "Third primary?"\n'
+                "    why: c\n"
+                "    allow_followup: false\n",
+                encoding="utf-8",
+            )
+
+            class _WorldA:
+                def __init__(self) -> None:
+                    self.calls: list[str] = []
+
+                async def call_view(self) -> dict[str, Any]:
+                    return {"ok": True, "data": {"personas": [{"id": "aoife"}, {"id": "declan"}, {"id": "roisin"}]}}
+
+                async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                    return {"ok": True, "data": {"pages": []}}
+
+                async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+                    self.calls.append(persona_id)
+                    if persona_id == "aoife":
+                        raise RuntimeError("HTTP 503 transient")
+                    return {"ok": True, "data": {"reply": f"Substantive answer from {persona_id} for {question}."}}
+
+            wa = _WorldA()
+            ba = await run_live_discovery(
+                world_client=wa,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-pol-a",
+                order_id="o-pol-a",
+                client_name="Demo",
+                request_text="Desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=3,
+                question_bank_path=bank_a,
+                ask_retry_delay_s=0.0,
+            )
+            assert wa.calls == ["aoife", "declan", "roisin"]
+            assert [q["source"] for q in ba.qa] == ["bank:p2", "bank:p3"]
+
+            # (b) Deferred topic re-asked at the end when budget remains:
+            # 3 entries, cap=3; p1 fails with 503 (later=2 -> 3-1-1=1 < 2 -> deferred to retry_later!),
+            # p2 succeeds (total=2), p3 has identical question text to p2 (0 calls spent -> total still 2 < 3!),
+            # so after last primary, retry_later re-asks p1 once more and succeeds (total=3)!
+            bank_b = tmp_path / "bank_b.yaml"
+            bank_b.write_text(
+                "questions:\n"
+                "  - persona: aoife\n"
+                "    topic: p1\n"
+                '    question: "First deferred primary?"\n'
+                "    why: a\n"
+                "    allow_followup: false\n"
+                "  - persona: declan\n"
+                "    topic: p2\n"
+                '    question: "Shared question text?"\n'
+                "    why: b\n"
+                "    allow_followup: false\n"
+                "  - persona: declan\n"
+                "    topic: p3_dup_text\n"
+                '    question: "Shared question text?"\n'
+                "    why: c\n"
+                "    allow_followup: false\n",
+                encoding="utf-8",
+            )
+
+            class _WorldB:
+                def __init__(self) -> None:
+                    self.calls: list[str] = []
+                    self.aoife_n = 0
+
+                async def call_view(self) -> dict[str, Any]:
+                    return {"ok": True, "data": {"personas": [{"id": "aoife"}, {"id": "declan"}]}}
+
+                async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                    return {"ok": True, "data": {"pages": []}}
+
+                async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+                    self.calls.append(persona_id)
+                    if persona_id == "aoife":
+                        self.aoife_n += 1
+                        if self.aoife_n == 1:
+                            raise asyncio.TimeoutError("first attempt timed out")
+                        return {"ok": True, "data": {"reply": "Recovered deferred answer from aoife on end pass."}}
+                    return {"ok": True, "data": {"reply": "Substantive answer from declan on primary two."}}
+
+            wb = _WorldB()
+            bb = await run_live_discovery(
+                world_client=wb,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-pol-b",
+                order_id="o-pol-b",
+                client_name="Demo",
+                request_text="Desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=3,
+                question_bank_path=bank_b,
+                ask_retry_delay_s=0.0,
+            )
+            assert wb.calls == ["aoife", "declan", "aoife"]
+            assert [q["source"] for q in bb.qa] == ["bank:p2", "bank_retry:p1"]
+
+            # (c) Failed follow-up (503) is NEVER retried!
+            bank_c = tmp_path / "bank_c.yaml"
+            bank_c.write_text(
+                "questions:\n"
+                "  - persona: aoife\n"
+                "    topic: p1_fu\n"
+                '    question: "Which refunds need approval?"\n'
+                "    why: a\n"
+                "  - persona: declan\n"
+                "    topic: p2\n"
+                '    question: "What goes into packing report?"\n'
+                "    why: b\n"
+                "    allow_followup: false\n",
+                encoding="utf-8",
+            )
+
+            class _WorldC:
+                def __init__(self) -> None:
+                    self.calls: list[tuple[str, str]] = []
+
+                async def call_view(self) -> dict[str, Any]:
+                    return {"ok": True, "data": {"personas": [{"id": "aoife"}, {"id": "declan"}]}}
+
+                async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                    return {"ok": True, "data": {"pages": []}}
+
+                async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+                    self.calls.append((persona_id, question))
+                    if persona_id == "aoife" and "€300" in question:
+                        raise RuntimeError("HTTP 503 on followup")
+                    if persona_id == "aoife":
+                        return {"ok": True, "data": {"reply": "Refunds above €300 need approval from finance."}}
+                    return {"ok": True, "data": {"reply": "Include weekly skip and pause counts in packing report."}}
+
+            wc = _WorldC()
+            bc = await run_live_discovery(
+                world_client=wc,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-pol-c",
+                order_id="o-pol-c",
+                client_name="Demo",
+                request_text="Desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=10,
+                question_bank_path=bank_c,
+                ask_retry_delay_s=0.0,
+            )
+            # Exactly 3 calls: aoife primary, aoife followup (503, NOT retried!), declan primary!
+            assert len(wc.calls) == 3
+            assert [q["source"] for q in bc.qa] == ["bank:p1_fu", "bank:p2"]
         finally:
             await gw.aclose()
             store.close()

@@ -1,6 +1,6 @@
 # Prioritized discovery question bank for Run 2 (C1 review of 1c1ff4a).
-# Primary questions: 41 (aoife: 12, roisin: 10, declan: 10, tomas: 9), each 1 clause, <=15 words.
-# Shared ask_person hard cap: 55 total calls (slot reservation guarantees all 41 primaries are asked).
+# Primary questions: 43 (aoife: 13, roisin: 10, declan: 10, tomas: 10), each 1 clause, <=15 words.
+# Shared ask_person hard cap: 55 total calls (slot reservation guarantees all 43 primaries are asked).
 
 background_lines:
   - "i look after our office customers"
@@ -161,9 +161,14 @@ questions:
     why: "Uncover expectation during payment failures."
 
   - persona: aoife
-    topic: gift_and_final_sale
-    question: "Are there special rules for gift cards or final sale orders?"
-    why: "Check rules for gift card and final sale flags."
+    topic: gift_card_orders
+    question: "Are there special rules for gift card orders?"
+    why: "Check rules for gift card orders."
+
+  - persona: aoife
+    topic: final_sale_orders
+    question: "Are there special rules for final sale orders?"
+    why: "Check rules for final sale orders."
 
   - persona: roisin
     topic: complaints
@@ -172,7 +177,7 @@ questions:
 
   - persona: roisin
     topic: missing_details
-    question: "What should we do when a customer omits their order number?"
+    question: "What if a customer doesn't give their order number?"
     why: "Uncover customer identification rule."
 
   - persona: roisin
@@ -191,9 +196,14 @@ questions:
     why: "Prevent unsafe money moves on office accounts."
 
   - persona: tomas
-    topic: office_swaps_and_address
-    question: "Can office accounts change delivery addresses or swap meals?"
-    why: "Check office rules on swaps and address updates."
+    topic: office_address_change
+    question: "Can office accounts change their delivery address?"
+    why: "Check office rules on delivery address updates."
+
+  - persona: tomas
+    topic: office_meal_swaps
+    question: "Can office accounts swap meals?"
+    why: "Check office rules on meal swaps."
 
   - persona: tomas
     topic: office_escalation

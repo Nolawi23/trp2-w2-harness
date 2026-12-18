@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -356,18 +356,26 @@ async def run_live_discovery(
     def _budget_ok() -> bool:
         return has_ask and total_ask_calls < call_cap and (time.monotonic() - t0) < max_duration_s
 
-    async def _ask(persona_id: str, question: str, source: str) -> dict[str, Any] | None:
+    async def _ask_with_status(
+        persona_id: str,
+        question: str,
+        source: str,
+        *,
+        allow_retry: bool = True,
+        can_retry_now: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Ask persona_id a question. Returns (record_or_None, deferred_transient_retry)."""
         nonlocal total_ask_calls
         if not _budget_ok():
-            return None
+            return None, False
         q_clean = question.strip()[:500]
         key = (persona_id.strip().lower(), q_clean.lower())
         if not q_clean or key in asked_pairs:
-            return None
+            return None, False
 
         for attempt in (1, 2):
             if not _budget_ok():
-                return None
+                return None, False
             total_ask_calls += 1
             try:
                 ans = unwrap_world_response(
@@ -379,15 +387,21 @@ async def run_live_discovery(
                 rec = {"index": idx, "persona_id": persona_id, "source": source, "question": q_clean, "answer": ans}
                 qa.append(rec)
                 store.append_conversation_log(run_id, {"order_id": order_id, "kind": "ask_person", **rec})
-                return rec
+                return rec, False
             except Exception as exc:
                 logger.warning("ask_person(%s) attempt %d failed: %s", persona_id, attempt, exc)
-                if attempt == 1 and _is_transient_ask_error(exc) and _budget_ok():
-                    if ask_retry_delay_s > 0:
-                        await asyncio.sleep(ask_retry_delay_s)
-                    continue
-                return None
-        return None
+                if attempt == 1 and allow_retry and _is_transient_ask_error(exc):
+                    if _budget_ok() and (can_retry_now is None or can_retry_now()):
+                        if ask_retry_delay_s > 0:
+                            await asyncio.sleep(ask_retry_delay_s)
+                        continue
+                    return None, True
+                return None, False
+        return None, False
+
+    async def _ask(persona_id: str, question: str, source: str) -> dict[str, Any] | None:
+        rec, _ = await _ask_with_status(persona_id, question, source, allow_retry=True)
+        return rec
 
     def _extract_reply_text(ans: Any) -> str:
         if isinstance(ans, dict):
@@ -400,7 +414,7 @@ async def run_live_discovery(
     followups_asked = 0
 
     if question_bank_path is not None and question_bank_path.exists():
-        # A2 + C1 review: Priority-ordered question bank with slot reservation for all primaries
+        # A2 + C1 review: Priority-ordered question bank with slot reservation for all primaries + deferred retry_later
         raw_bank, background_lines = load_question_bank_config(question_bank_path)
         valid_entries: list[dict[str, Any]] = []
         seen_bank_keys: set[tuple[str, str]] = set()
@@ -418,6 +432,8 @@ async def run_live_discovery(
 
         seen_replies: set[str] = set()
         asked_topics: set[tuple[str, str]] = set()
+        retry_later: list[dict[str, Any]] = []
+
         for idx, entry in enumerate(valid_entries):
             if not _budget_ok():
                 break
@@ -429,9 +445,24 @@ async def run_live_discovery(
             if topic_key in asked_topics:
                 continue
 
-            rec = await _ask(pid, q, f"bank:{topic}")
+            def _remaining_later(cur_idx: int = idx) -> int:
+                return sum(
+                    1
+                    for later in valid_entries[cur_idx + 1 :]
+                    if (later["persona"].lower(), later["topic"].lower()) not in asked_topics
+                )
+
+            rec, deferred = await _ask_with_status(
+                pid,
+                q,
+                f"bank:{topic}",
+                allow_retry=True,
+                can_retry_now=lambda: (call_cap - total_ask_calls - 1) >= _remaining_later(),
+            )
             if rec is None:
-                # C1 #2: topic counts as asked ONLY once a reply arrives
+                # C1 #2: topic counts as asked ONLY once a reply arrives; defer transient failure if slots tight
+                if deferred:
+                    retry_later.append(entry)
                 continue
             asked_topics.add(topic_key)
 
@@ -443,17 +474,13 @@ async def run_live_discovery(
                 seen_replies.add(norm)
             if not is_repeat and not is_bg:
                 seen_substantive.setdefault(pid, set()).add(norm)
-                # C1 #1: reserve slots for all unasked bank primaries before spending a follow-up!
-                remaining_primaries = sum(
-                    1
-                    for later in valid_entries[idx + 1 :]
-                    if (later["persona"].lower(), later["topic"].lower()) not in asked_topics
-                )
-                can_followup = (call_cap - total_ask_calls - 1) >= remaining_primaries
+                # C1 #1: reserve slots for all unasked later bank primaries before spending a follow-up!
+                can_followup = (call_cap - total_ask_calls - 1) >= _remaining_later()
                 if allow_followup and _budget_ok() and can_followup:
                     fu_q = _build_detail_followup(pid, topic, rep)
                     if fu_q:
-                        fu_rec = await _ask(pid, fu_q, f"followup:{topic}")
+                        # Follow-ups are NEVER retried
+                        fu_rec, _ = await _ask_with_status(pid, fu_q, f"followup:{topic}", allow_retry=False)
                         if fu_rec is not None:
                             followups_asked += 1
                             fu_rep = _extract_reply_text(fu_rec.get("answer"))
@@ -463,6 +490,26 @@ async def run_live_discovery(
                             if fu_norm:
                                 seen_replies.add(fu_norm)
                             # Addendum #3: if follow-up repeats an earlier reply, never retry; move on
+
+        # C1 polish #2: After the last primary, ask each retry_later topic once more, in bank order, while budget remains
+        for entry in retry_later:
+            if not _budget_ok():
+                break
+            pid = entry["persona"]
+            topic = entry["topic"]
+            q = entry["question"]
+            topic_key = (pid.lower(), topic.lower())
+            if topic_key in asked_topics:
+                continue
+            rec, _ = await _ask_with_status(pid, q, f"bank_retry:{topic}", allow_retry=False)
+            if rec is not None:
+                asked_topics.add(topic_key)
+                rep = _extract_reply_text(rec.get("answer"))
+                norm = _normalize_reply(rep)
+                if norm:
+                    if norm not in seen_replies and not _is_greeting_or_background(rep, background_lines):
+                        seen_substantive.setdefault(pid, set()).add(norm)
+                    seen_replies.add(norm)
         rounds_completed = 1
     else:
         # Pass 1: suggested_questions per persona
