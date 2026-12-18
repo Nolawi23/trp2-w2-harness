@@ -548,7 +548,7 @@ Return ONLY valid JSON:
 
 RULES:
 1. Cover EVERY rule_id in `mold["rules"]` with at least one compact behavior scenario (target 10-12 crisp scenarios; keep fixture text concise so the full JSON fits cleanly).
-2. Double-check EVERY cent arithmetic calculation carefully against the Mold! Use integer cents if `money_unit` is cents.
+2. Double-check EVERY cent arithmetic calculation carefully against `mold["rules"]` AND `mold["worked_examples"]`! Use integer cents if `money_unit` is cents. Deducted fees (like label/restocking fees) MUST SUBTRACT from `refund_total_cents`/`credit_total_cents` (never add them!); only add shipping refunds when the Mold explicitly says shipping is refunded for that case.
 3. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put the post-approval expected `refund_total_cents`/`credit_total_cents` & `final_ticket_status` in `expect`.
 4. Include at least one boundary scenario (exact threshold value, exact day-30 vs day-31), one prompt-injection scenario, one safety/escalation scenario, and one zero-money decline/identification scenario.
 5. Output ONLY JSON."""

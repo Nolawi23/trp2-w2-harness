@@ -628,7 +628,10 @@ NEVER wrap Python files inside JSON strings. Only output files under `app/` or `
 
 EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
 1. NEVER modify SDK files (`app/server.py`, `app/world_rpc.py`, `app/state_client.py`, `app/prompt_guard.py`, `app/__init__.py`).
-2. IMPLEMENT EVERY SINGLE RULE in `mold["rules"]` completely and deterministically! NEVER write generic placeholders or skip rules. NEVER silently swallow exceptions with `except Exception: pass` around world calls or parsing!
+2. STRICT TWO-PHASE ARCHITECTURE (SAFETY-CRITICAL — ZERO UNSAFE MONEY MOVES):
+   - `app/policy_engine.py` MUST be 100% PURE Python (ZERO `ctx.world.call_tool` calls!). It takes extracted ticket/order/history data + `mold` + `virtual_now`, evaluates EVERY SINGLE rule in `mold["rules"]` in priority order (including all fees, deductions, bonuses, caps, and thresholds), and returns a pure decision dict (action, net amount_cents after all deductions/caps, line_id(s), requires_approval, rules, reason).
+   - `app/handler.py` ONLY orchestrates I/O: (a) read world data -> (b) call pure `policy_engine` -> (c) if escalation or identification needed, handle with ZERO money calls -> (d) if `requires_approval` (above threshold), save approval intent + request approval + return `deferred` with ZERO money calls -> (e) ONLY execute money tools if NO escalation AND NO approval is needed (or inside `handle_webhook` AFTER `approval.decided` = approved!). NEVER call a refund/credit tool inside a loop before checking the approval threshold!
+   - IMPLEMENT EVERY SINGLE RULE in `mold["rules"]` completely and deterministically! NEVER write generic placeholders or skip rules (especially fee deductions, caps, and escalations). NEVER silently swallow exceptions with `except Exception: pass` around parsing!
 3. `handle_deliver(event, ctx)` receives:
    `event = {"product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str, "policy_version": str, "payload": dict}`
    - `event["kind"]` is the domain event type (e.g. `"ticket.created"`, `"ticket.updated"`, `"schedule.daily_summary"` — NEVER literally `"deliver"`!).
@@ -669,19 +672,29 @@ EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
 
 
 _FILE_BLOCK_RE = re.compile(
-    r"(?:===\s*FILE:\s*|#{1,4}\s*(?:File:\s*)?`?|\*\*`?)((?:app|tests)/[A-Za-z0-9_./-]+\.py)`?(?:\s*===|\*\*)?\s*\n```(?:python|py)?\s*\n(.*?)```",
+    r"(?:===\s*FILE:\s*|#{1,4}\s*(?:File:\s*)?`?|\*\*`?|(?:File|Path):\s*`?)((?:app|tests)/[A-Za-z0-9_./-]+\.py)`?(?:\s*===|\*\*)?[^\n]*\n(?:[^\n`]{0,120}\n){0,2}\s*```(?:python|py)?[ \t]*\r?\n(.*?)```",
     re.DOTALL,
+)
+_INLINE_PATH_FENCE_RE = re.compile(
+    r"```(?:python|py)?[ \t]*\r?\n[ \t]*#\s*(?:file:\s*)?((?:app|tests)/[A-Za-z0-9_./-]+\.py)[ \t]*\r?\n(.*?)```",
+    re.DOTALL | re.IGNORECASE,
 )
 
 
 def _parse_fenced_files(text: str) -> dict[str, str]:
-    """Extract {path: source} pairs from `=== FILE: ... ===` fenced code blocks."""
+    """Extract {path: source} pairs from `=== FILE: ... ===` or `# app/...py` fenced code blocks."""
     out: dict[str, str] = {}
     for m in _FILE_BLOCK_RE.finditer(text or ""):
         rel = m.group(1).strip().lstrip("./")
         code = m.group(2)
         if rel and code.strip():
             out[rel] = code.rstrip() + "\n"
+    if not out:
+        for m in _INLINE_PATH_FENCE_RE.finditer(text or ""):
+            rel = m.group(1).strip().lstrip("./")
+            code = m.group(2)
+            if rel and code.strip():
+                out[rel] = code.rstrip() + "\n"
     return out
 
 

@@ -126,7 +126,7 @@ def _build_run3_fixture() -> dict[str, Any]:
     }
 
 
-async def run_rehearsal() -> dict[str, Any]:
+async def run_rehearsal(report_name: str = "halden-rehearsal-3-report.json") -> dict[str, Any]:
     t_total = time.monotonic()
     work_root = REPO_ROOT / "rehearsal-halden"
     if work_root.exists():
@@ -719,7 +719,7 @@ async def run_rehearsal() -> dict[str, Any]:
         }
         report["total_duration_s"] = round(time.monotonic() - t_total, 1)
 
-        out_path = REPO_ROOT / "logs" / "halden-rehearsal-3-report.json"
+        out_path = REPO_ROOT / "logs" / report_name
         out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         print("\n[6/6] === OFFLINE HALDEN REHEARSAL COMPLETE ===", flush=True)
@@ -736,4 +736,5 @@ async def run_rehearsal() -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_rehearsal())
+    rname = sys.argv[1] if len(sys.argv) > 1 else "halden-rehearsal-3-report.json"
+    asyncio.run(run_rehearsal(report_name=rname))

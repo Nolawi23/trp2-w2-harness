@@ -129,6 +129,19 @@ def test_parse_fenced_files_extracts_app_and_tests() -> None:
     assert set(parsed.keys()) == {"app/policy_engine.py", "tests/test_product_unit.py"}
     assert "return 42" in parsed["app/policy_engine.py"]
 
+    # Also handle blank lines between header and fence + inline `# app/...` fallback
+    loose = (
+        "### File: `app/handler.py`\n\n"
+        "Here is the fixed handler:\n"
+        "```python\n"
+        "async def handle_deliver(e, ctx):\n"
+        "    return {'status': 'handled'}\n"
+        "```\n"
+    )
+    assert "app/handler.py" in _parse_fenced_files(loose)
+    inline = "```python\n# app/extractor.py\ndef parse(s):\n    return s\n```\n"
+    assert "app/extractor.py" in _parse_fenced_files(inline)
+
 
 def test_autonomous_worker_passes_synthetic_check_contract_flow(tmp_path: Path) -> None:
     async def _run() -> None:
