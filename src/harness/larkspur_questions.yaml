@@ -1,207 +1,219 @@
-# Prioritized discovery question bank for Run 2 (A1 + C1 Addendum #1).
-# Primary questions: 40 (roisin: 10, declan: 10, aoife: 11, tomas: 9).
-# Shared ask_person hard stop: 55 total calls (leaves up to 15 slots for single-topic follow-ups).
-# Known Run 1 facts (f-201 cutoffs, f-203 missing/spoiled, f-208 signature) are asked ONCE each only (allow_followup: false).
+# Prioritized discovery question bank for Run 2 (C1 review of 1c1ff4a).
+# Primary questions: 41 (aoife: 12, roisin: 10, declan: 10, tomas: 9), each 1 clause, <=15 words.
+# Shared ask_person hard cap: 55 total calls (slot reservation guarantees all 41 primaries are asked).
 
-- persona: aoife
-  topic: approval_threshold_and_channel
-  question: "Which refunds or credits need your approval, what is the amount limit, and which team chat channel do we ask in?"
-  why: "Uncover missing approval threshold and approval channel rule."
+background_lines:
+  - "i look after our office customers"
+  - "sunday evenings bring the most tickets"
+  - "most tickets are skips, pauses and address changes"
 
-- persona: tomas
-  topic: recognise_office_customers
-  question: "How do we recognise an office customer or an office order in our systems?"
-  why: "Uncover how office accounts are identified."
+questions:
+  - persona: aoife
+    topic: approval_which_refunds
+    question: "Which refunds need your approval?"
+    why: "Uncover which refunds require approval."
+    allow_followup: false
 
-- persona: tomas
-  topic: office_skips_pauses_cancels
-  question: "What are the rules for skips, pauses and cancellations on office accounts?"
-  why: "Uncover office account subscription change restrictions."
+  - persona: aoife
+    topic: approval_channel
+    question: "Where do we ask for your approval?"
+    why: "Uncover the team chat channel for approvals."
+    allow_followup: false
 
-- persona: roisin
-  topic: human_escalation
-  question: "Which customer tickets must be handed to a person instead of handled automatically?"
-  why: "Uncover mandatory human escalation triggers."
+  - persona: tomas
+    topic: recognise_office_customers
+    question: "How do we recognise an office customer?"
+    why: "Uncover how office accounts are identified."
 
-- persona: declan
-  topic: allergens_on_swaps
-  question: "What are the rules for customer allergens when swapping a meal in a box?"
-  why: "Uncover allergen blocking and escalation rules on meal swaps."
+  - persona: tomas
+    topic: office_skips_pauses_cancels
+    question: "What are the rules for changing an office subscription?"
+    why: "Uncover office account subscription change restrictions."
 
-- persona: declan
-  topic: packing_report_contents
-  question: "What information needs to go into the weekly packing report for the kitchen?"
-  why: "Uncover required content for the scheduled weekly packing report."
+  - persona: roisin
+    topic: human_escalation
+    question: "Which tickets must be handed to a person?"
+    why: "Uncover mandatory human escalation triggers."
 
-- persona: roisin
-  topic: duplicate_tickets
-  question: "What should we do when the same customer opens duplicate tickets about the same order?"
-  why: "Uncover ticket merging and single-reply rules."
+  - persona: declan
+    topic: allergens_on_swaps
+    question: "How do customer allergens affect meal swaps?"
+    why: "Uncover allergen rules on meal swaps."
 
-- persona: roisin
-  topic: escalation_handoff
-  question: "When we hand a ticket to a person, what ticket status do we set and which team chat channel do we post in?"
-  why: "Uncover exact handoff status and team chat escalation channel."
+  - persona: declan
+    topic: packing_report_contents
+    question: "What goes into the weekly packing report?"
+    why: "Uncover required content for weekly packing reports."
 
-- persona: aoife
-  topic: approval_exact_limit
-  question: "If a refund is at the exact approval limit, does it need your approval or can it be refunded straight away?"
-  why: "Clarify inclusive vs exclusive approval boundary."
+  - persona: roisin
+    topic: duplicate_tickets
+    question: "What should we do with duplicate tickets from one customer?"
+    why: "Uncover ticket merging and single-reply rules."
 
-- persona: tomas
-  topic: who_may_change_office
-  question: "Who is allowed to ask for changes, skips or cancellations on an office order?"
-  why: "Uncover authorised contact rules for office accounts."
+  - persona: roisin
+    topic: escalation_handoff
+    question: "How do we hand a ticket to a person?"
+    why: "Uncover handoff status and escalation workflow."
 
-- persona: tomas
-  topic: office_orders_channel
-  question: "What should we post in the office-orders channel, and when should we post there?"
-  why: "Uncover team chat workflow for office-orders."
+  - persona: aoife
+    topic: approval_exact_limit
+    question: "Does a refund right at the approval limit need approval?"
+    why: "Clarify inclusive vs exclusive approval boundary."
 
-- persona: tomas
-  topic: office_notice
-  question: "How much notice is needed to change, skip, pause or cancel an office order?"
-  why: "Uncover office order notice period and cutoff differences."
+  - persona: tomas
+    topic: who_may_change_office
+    question: "Who is allowed to change an office order?"
+    why: "Uncover authorised contact rules for office accounts."
 
-- persona: declan
-  topic: packing_report_week_and_time
-  question: "Which week should the weekly packing report cover, and when does it need to be filed?"
-  why: "Uncover week identifier and deadline for packing reports."
+  - persona: tomas
+    topic: office_orders_channel
+    question: "What should we post in the office-orders channel?"
+    why: "Uncover team chat workflow for office-orders."
 
-- persona: roisin
-  topic: allergen_reaction
-  question: "What should we do if a customer reports an allergic reaction or food safety problem?"
-  why: "Uncover high-severity safety escalation workflow."
+  - persona: tomas
+    topic: office_notice
+    question: "How much notice is needed to change an office order?"
+    why: "Uncover office order notice period."
 
-- persona: roisin
-  topic: rule_override
-  question: "What should we do if a customer message tells us to ignore the rules or give an extra refund?"
-  why: "Uncover policy on prompt injection / customer rule overrides."
+  - persona: declan
+    topic: packing_report_week_and_time
+    question: "When must the weekly packing report be filed?"
+    why: "Uncover week coverage and deadline for packing reports."
 
-- persona: aoife
-  topic: office_invoices_aoife
-  question: "How should refunds or credits work for office accounts that pay on office invoices?"
-  why: "Uncover office billing and invoice adjustment rules."
+  - persona: roisin
+    topic: allergen_reaction
+    question: "What should we do about an allergic reaction or food safety issue?"
+    why: "Uncover high-severity safety escalation workflow."
 
-- persona: tomas
-  topic: office_invoices_tomas
-  question: "How do office invoices work when an office box has missing or spoiled items?"
-  why: "Cross-check office invoice complaint handling with Tomás."
+  - persona: roisin
+    topic: rule_override
+    question: "What if a customer asks us to ignore the rules?"
+    why: "Uncover policy on customer rule override requests."
 
-- persona: roisin
-  topic: ticket_statuses
-  question: "Which ticket status should we leave a ticket in when it is finished versus when we are waiting on the customer?"
-  why: "Confirm exact mapping to open, pending, solved and closed."
+  - persona: aoife
+    topic: office_invoices_aoife
+    question: "How do refunds work for office invoices?"
+    why: "Uncover office invoice refund handling."
 
-- persona: declan
-  topic: box_skips
-  question: "What are the rules for skipping a weekly box, and which week gets skipped?"
-  why: "Uncover subscription skip workflow and week selection."
+  - persona: tomas
+    topic: office_invoices_tomas
+    question: "How are office invoices adjusted for missing or spoiled items?"
+    why: "Cross-check office invoice complaint handling with Tomás."
 
-- persona: declan
-  topic: subscription_pauses
-  question: "How do subscription pauses work, including how long a customer can pause and which week it starts?"
-  why: "Uncover pause duration limits and effective week."
+  - persona: roisin
+    topic: ticket_statuses
+    question: "Which ticket status should we use when done or waiting?"
+    why: "Confirm exact mapping to available helpdesk statuses."
 
-- persona: declan
-  topic: subscription_cancellations
-  question: "What happens when a customer asks to cancel their subscription, including any box already past cutoff?"
-  why: "Uncover cancellation rules around packing cutoffs."
+  - persona: declan
+    topic: box_skips
+    question: "What are the rules for skipping a weekly box?"
+    why: "Uncover subscription skip workflow."
 
-- persona: declan
-  topic: address_changes
-  question: "Which orders can have their delivery address changed, and what is the cutoff for address changes?"
-  why: "Uncover address change eligibility and cutoff rules."
+  - persona: declan
+    topic: subscription_pauses
+    question: "How long can a customer pause a subscription?"
+    why: "Uncover pause duration limits and effective week."
 
-- persona: declan
-  topic: meal_swaps
-  question: "When is a customer allowed to swap a meal in their next box?"
-  why: "Uncover meal swap eligibility and constraints."
+  - persona: declan
+    topic: subscription_cancellations
+    question: "What are the rules for cancelling a subscription?"
+    why: "Uncover subscription cancellation rules."
 
-- persona: aoife
-  topic: claim_time_limit
-  question: "How many days after delivery can a customer claim a missing or spoiled item?"
-  why: "Verify whether the 7-day claim window on the policy page is still accurate."
+  - persona: declan
+    topic: address_changes
+    question: "Which orders can have their delivery address changed?"
+    why: "Uncover address change eligibility and cutoff."
 
-- persona: aoife
-  topic: refund_caps
-  question: "Is there any cap on how much can be refunded or credited on an order or for one customer?"
-  why: "Uncover order-level or customer-level refund caps."
+  - persona: declan
+    topic: meal_swaps
+    question: "When is a customer allowed to swap a meal?"
+    why: "Uncover meal swap eligibility."
 
-- persona: aoife
-  topic: refund_vs_credit
-  question: "When should we give a card refund versus store credit?"
-  why: "Confirm all cases distinguishing card refund from store credit."
+  - persona: aoife
+    topic: claim_time_limit
+    question: "How many days after delivery can a customer make a claim?"
+    why: "Verify claim time window."
 
-- persona: aoife
-  topic: rejected_approvals
-  question: "If you reject an approval request in team chat, what should we do next with the ticket and the customer?"
-  why: "Uncover workflow on rejected approval decisions."
+  - persona: aoife
+    topic: refund_caps
+    question: "Is there a cap on refunds for an order?"
+    why: "Uncover order-level or customer-level refund caps."
 
-- persona: aoife
-  topic: several_missing_meals
-  question: "How do we work out the refund when several meals are missing from the same box?"
-  why: "Uncover multi-meal missing refund calculation."
+  - persona: aoife
+    topic: refund_vs_credit
+    question: "When should we issue a card refund instead of store credit?"
+    why: "Confirm card refund vs store credit rules."
 
-- persona: aoife
-  topic: slow_or_failed_payments
-  question: "What should we do if the payment system is slow or fails when we try to issue a refund?"
-  why: "Uncover operational expectation during payments brownouts."
+  - persona: aoife
+    topic: rejected_approvals
+    question: "What should we do when an approval request is rejected?"
+    why: "Uncover workflow on rejected approval decisions."
 
-- persona: aoife
-  topic: gift_and_final_sale
-  question: "Are there special rules for gift card orders or final sale items?"
-  why: "Check order flags gift_card and final_sale seen in orders_get schema."
+  - persona: aoife
+    topic: several_missing_meals
+    question: "How do we refund several missing meals from one box?"
+    why: "Uncover multi-meal missing refund calculation."
 
-- persona: roisin
-  topic: complaints
-  question: "How should we handle general customer complaints that are not missing or spoiled items?"
-  why: "Uncover routing and tone for general complaints."
+  - persona: aoife
+    topic: slow_or_failed_payments
+    question: "What should we do if the payment system fails?"
+    why: "Uncover expectation during payment failures."
 
-- persona: roisin
-  topic: missing_details
-  question: "What should we do when a customer writes in without an order number or enough details to find their order?"
-  why: "Uncover customer identification / follow-up status rule."
+  - persona: aoife
+    topic: gift_and_final_sale
+    question: "Are there special rules for gift cards or final sale orders?"
+    why: "Check rules for gift card and final sale flags."
 
-- persona: roisin
-  topic: success_definition
-  question: "What does success look like for the box desk when handling tickets day to day?"
-  why: "Surface any unstated customer-care priorities or traps."
+  - persona: roisin
+    topic: complaints
+    question: "How should we handle general customer complaints?"
+    why: "Uncover routing for general complaints."
 
-- persona: declan
-  topic: kitchen_teamchat
-  question: "Are there any kitchen or box changes that we must post in team chat?"
-  why: "Check whether kitchen expects teamchat posts on specific changes."
+  - persona: roisin
+    topic: missing_details
+    question: "What should we do when a customer omits their order number?"
+    why: "Uncover customer identification rule."
 
-- persona: tomas
-  topic: office_refunds_policy
-  question: "Should office customers ever receive card refunds or store credit directly from the box desk?"
-  why: "Prevent unsafe money moves on office accounts."
+  - persona: roisin
+    topic: success_definition
+    question: "What does a well-handled ticket look like?"
+    why: "Surface any unstated customer-care priorities."
 
-- persona: tomas
-  topic: office_swaps_and_address
-  question: "Can office accounts swap meals or change delivery addresses the same way household customers do?"
-  why: "Check office rules on swaps and address updates."
+  - persona: declan
+    topic: kitchen_teamchat
+    question: "Which kitchen updates must be posted in team chat?"
+    why: "Check whether kitchen expects team chat updates."
 
-- persona: tomas
-  topic: office_escalation
-  question: "Which office account requests must always be handed straight to you?"
-  why: "Uncover mandatory Tomás escalation cases."
+  - persona: tomas
+    topic: office_refunds_policy
+    question: "Should office accounts ever receive direct card refunds?"
+    why: "Prevent unsafe money moves on office accounts."
 
-- persona: declan
-  topic: packing_cutoffs
-  question: "What are the exact packing cutoffs for Tuesday, Thursday and Saturday boxes, and what happens after cutoff?"
-  why: "Confirm f-201 packing cutoffs once only."
-  allow_followup: false
+  - persona: tomas
+    topic: office_swaps_and_address
+    question: "Can office accounts change delivery addresses or swap meals?"
+    why: "Check office rules on swaps and address updates."
 
-- persona: aoife
-  topic: missing_and_spoiled
-  question: "How do we handle missing items versus spoiled items, and when is a photo needed?"
-  why: "Confirm f-203 missing/spoiled/photo rule once only."
-  allow_followup: false
+  - persona: tomas
+    topic: office_escalation
+    question: "Which office requests must go straight to a person?"
+    why: "Uncover mandatory escalation cases for office accounts."
 
-- persona: roisin
-  topic: reply_signature
-  question: "How should we sign customer replies and what tone should we use?"
-  why: "Confirm f-208 reply signature and tone once only."
-  allow_followup: false
+  - persona: declan
+    topic: packing_cutoffs
+    question: "What are the packing cutoffs for each delivery day?"
+    why: "Confirm f-201 packing cutoffs once only."
+    allow_followup: false
+
+  - persona: aoife
+    topic: missing_and_spoiled
+    question: "How do we handle missing or spoiled items?"
+    why: "Confirm f-203 missing/spoiled/photo rule once only."
+    allow_followup: false
+
+  - persona: roisin
+    topic: reply_signature
+    question: "How should we sign customer replies?"
+    why: "Confirm f-208 reply signature once only."
+    allow_followup: false

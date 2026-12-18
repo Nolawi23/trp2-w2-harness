@@ -16,7 +16,13 @@ from fake_halden_world import FakeHaldenWorld
 from harness.autonomous_worker import AutonomousOrderWorker
 from harness.cli import parse_config
 from harness.config import HarnessConfig
-from harness.discovery_mold import load_question_bank, run_live_discovery
+from harness.discovery_mold import (
+    _DEFLECTION_RE,
+    _build_detail_followup,
+    load_question_bank,
+    load_question_bank_config,
+    run_live_discovery,
+)
 from harness.front_door import DEFERRED_GUARD_SUMMARY, FrontDoor
 from harness.llm_gateway import LLMGateway
 from harness.practice_probe import run_practice_probe
@@ -40,24 +46,40 @@ def _make_store(tmp_path: Path) -> StateStore:
 
 
 def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
-    bank = load_question_bank(BANK_PATH)
-    assert len(bank) == 40
+    bank, bg_lines = load_question_bank_config(BANK_PATH)
+    assert len(bank) == 41
+    assert len(bg_lines) == 3
     by_persona = Counter(item["persona"] for item in bank)
-    assert dict(by_persona) == {"roisin": 10, "declan": 10, "aoife": 11, "tomas": 9}
+    assert dict(by_persona) == {"aoife": 12, "roisin": 10, "declan": 10, "tomas": 9}
+
+    assert bank[0]["question"] == "Which refunds need your approval?"
+    assert bank[1]["question"] == "Where do we ask for your approval?"
 
     seen_topics: set[tuple[str, str]] = set()
     for item in bank:
         assert item["persona"] in ("roisin", "declan", "aoife", "tomas")
         assert item["topic"]
         assert item["why"]
-        assert 10 <= len(item["question"]) <= 200
+        q = item["question"]
+        assert 4 <= len(q.split()) <= 15, f"Too many words ({len(q.split())}): {q}"
+        assert len(q) <= 200
         key = (item["persona"], item["topic"])
         assert key not in seen_topics
         seen_topics.add(key)
 
     by_topic = {item["topic"]: item for item in bank}
-    for known in ("packing_cutoffs", "missing_and_spoiled", "reply_signature"):
-        assert by_topic[known].get("allow_followup") is False
+    for no_fu in ("approval_which_refunds", "approval_channel", "packing_cutoffs", "missing_and_spoiled", "reply_signature"):
+        assert by_topic[no_fu].get("allow_followup") is False
+
+    # C1 #4 & #5: templates are single-question, approval template deleted, _DEFLECTION_RE has no Larkspur strings
+    ch_fu = _build_detail_followup("aoife", "chan", "Post requests in the #accounts channel.")
+    off_fu = _build_detail_followup("tomas", "off", "Office accounts are billed on monthly invoices.")
+    app_fu = _build_detail_followup("aoife", "app", "Large refunds require manager approval.")
+    assert ch_fu is not None and "status" not in ch_fu.lower()
+    assert off_fu is not None and "status" not in off_fu.lower()
+    assert app_fu is not None and "rejected" not in app_fu.lower()
+    for larkspur_str in ("office customers", "sunday evenings", "skips, pauses"):
+        assert larkspur_str not in _DEFLECTION_RE.pattern.lower()
 
 
 def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path: Path) -> None:
@@ -127,7 +149,7 @@ def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path:
             app_tools=[],
         )
         try:
-            # Cap at 5 total calls across primary + follow-ups (Addendum #1)
+            # Cap at 6 total calls across 5 primaries + follow-ups (Addendum #1 + C1 #1 slot reservation!)
             bundle = await run_live_discovery(
                 world_client=wc,  # type: ignore[arg-type]
                 discovered=discovered,
@@ -138,24 +160,186 @@ def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path:
                 client_name="Demo",
                 request_text="Build desk",
                 virtual_now="2026-03-08T18:00:00Z",
-                max_questions=5,
+                max_questions=6,
                 question_bank_path=bank_file,
+                ask_retry_delay_s=0.0,
             )
-            # Call 1: aoife limit (novel €300) -> Call 2: aoife followup naming €300 (repeats -> move on!)
+            # Call 1: aoife limit (novel €300) -> 6-1-1=4 >= 4 remaining -> Call 2: aoife followup naming €300 (repeats -> move on!)
             # Call 3: aoife repeat_topic (repeats -> NO followup!)
             # Call 4: tomas greeting_topic (greeting -> NO followup!)
-            # Call 5: declan cutoff (allow_followup: false -> hits hard cap 5 -> stops before roisin!)
-            assert len(wc.calls) == 5
-            assert len(bundle.qa) == 5
+            # Call 5: declan cutoff (allow_followup: false)
+            # Call 6: roisin merge (all 5 primaries asked within cap 6!)
+            assert len(wc.calls) == 6
+            assert len(bundle.qa) == 6
             assert "€300" in wc.calls[1][1]
             assert bundle.qa[1]["source"] == "followup:limit"
             assert bundle.qa[2]["source"] == "bank:repeat_topic"
             assert bundle.qa[3]["source"] == "bank:greeting_topic"
             assert bundle.qa[4]["source"] == "bank:cutoff"
+            assert bundle.qa[5]["source"] == "bank:merge"
 
             conv_lines = (tmp_path / "conversations" / "r-a2.jsonl").read_text(encoding="utf-8").splitlines()
             ask_lines = [json.loads(l) for l in conv_lines if json.loads(l).get("kind") == "ask_person"]
-            assert len(ask_lines) == 5
+            assert len(ask_lines) == 6
+        finally:
+            await gw.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_c1_slot_reservation_asks_all_41_primaries_when_every_reply_novel(tmp_path: Path) -> None:
+    """C1 #1 MUST: 41 primaries, every reply novel -> all 41 primaries asked, total calls <= 55."""
+    store = _make_store(tmp_path)
+
+    class _AllNovelWorld:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def call_view(self) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "data": {
+                    "personas": [
+                        {"id": "roisin"},
+                        {"id": "declan"},
+                        {"id": "aoife"},
+                        {"id": "tomas"},
+                    ]
+                },
+            }
+
+        async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True, "data": {"pages": []}}
+
+        async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+            self.calls.append((persona_id, question))
+            n = len(self.calls)
+            return {
+                "ok": True,
+                "data": {
+                    "reply": f"Detailed unique business rule #{n} from {persona_id} answering: {question}"
+                },
+            }
+
+    async def _run() -> None:
+        wc = _AllNovelWorld()
+        gw = LLMGateway(store=store, environ={})
+        discovered = DiscoveredWorldTools(
+            factory_tools=[{"name": "view"}, {"name": "ask_person"}],
+            app_tools=[],
+        )
+        try:
+            bundle = await run_live_discovery(
+                world_client=wc,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-c1-reserve",
+                order_id="o-c1-reserve",
+                client_name="Demo",
+                request_text="Build desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=55,
+                question_bank_path=BANK_PATH,
+                ask_retry_delay_s=0.0,
+            )
+            primaries = [q for q in bundle.qa if str(q.get("source", "")).startswith("bank:")]
+            followups = [q for q in bundle.qa if str(q.get("source", "")).startswith("followup:")]
+            assert len(primaries) == 41, f"Expected all 41 primaries, got {len(primaries)}"
+            assert len(followups) == 14
+            assert len(wc.calls) == 55
+            assert len(bundle.qa) <= 55
+        finally:
+            await gw.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_c1_ask_person_retries_once_on_5xx_or_timeout_and_counts_both_attempts(tmp_path: Path) -> None:
+    """C1 #2 MUST: 5xx/timeout retries once after delay, both attempts count toward cap, topic asked only on reply."""
+    store = _make_store(tmp_path)
+    bank_file = tmp_path / "retry_bank.yaml"
+    bank_file.write_text(
+        "background_lines:\n"
+        '  - "i look after our office customers"\n'
+        "questions:\n"
+        "  - persona: aoife\n"
+        "    topic: transient_503\n"
+        '    question: "Which refunds need your approval?"\n'
+        '    why: "t1"\n'
+        "    allow_followup: false\n"
+        "  - persona: declan\n"
+        "    topic: double_timeout\n"
+        '    question: "What goes into the weekly packing report?"\n'
+        '    why: "t2"\n'
+        "    allow_followup: false\n"
+        "  - persona: tomas\n"
+        "    topic: bg_line_test\n"
+        '    question: "How do we recognise an office customer?"\n'
+        '    why: "t3"\n',
+        encoding="utf-8",
+    )
+
+    class _FlakyWorld:
+        def __init__(self) -> None:
+            self.attempts: list[tuple[str, str]] = []
+            self.aoife_tries = 0
+
+        async def call_view(self) -> dict[str, Any]:
+            return {"ok": True, "data": {"personas": [{"id": "aoife"}, {"id": "declan"}, {"id": "tomas"}]}}
+
+        async def call_exact_factory_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True, "data": {"pages": []}}
+
+        async def call_ask_person(self, persona_id: str, question: str) -> dict[str, Any]:
+            self.attempts.append((persona_id, question))
+            if persona_id == "aoife":
+                self.aoife_tries += 1
+                if self.aoife_tries == 1:
+                    raise RuntimeError("MCP HTTP 503 service_unavailable")
+                return {"ok": True, "data": {"reply": "Refunds over €300 need approval in accounts."}}
+            if persona_id == "declan":
+                raise asyncio.TimeoutError("simulated ask_person timeout")
+            return {"ok": True, "data": {"reply": "I look after our office customers. Happy to chat."}}
+
+    async def _run() -> None:
+        wc = _FlakyWorld()
+        gw = LLMGateway(store=store, environ={})
+        discovered = DiscoveredWorldTools(
+            factory_tools=[{"name": "view"}, {"name": "ask_person"}],
+            app_tools=[],
+        )
+        try:
+            bundle = await run_live_discovery(
+                world_client=wc,  # type: ignore[arg-type]
+                discovered=discovered,
+                gateway=gw,
+                store=store,
+                run_id="r-c1-retry",
+                order_id="o-c1-retry",
+                client_name="Demo",
+                request_text="Build desk",
+                virtual_now="2026-03-08T18:00:00Z",
+                max_questions=55,
+                question_bank_path=bank_file,
+                ask_retry_delay_s=0.01,
+            )
+            # aoife: 2 attempts (503 -> ok); declan: 2 attempts (timeout -> timeout, NOT marked asked);
+            # tomas: 1 attempt (matched YAML background_lines -> NO followup!) => 5 total attempts, 2 replies!
+            assert len(wc.attempts) == 5
+            assert len(bundle.qa) == 2
+            assert [q["source"] for q in bundle.qa] == ["bank:transient_503", "bank:bg_line_test"]
+
+            ledger = [
+                json.loads(l)
+                for l in (tmp_path / "ledger" / "r-c1-retry.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            disc = next(r for r in ledger if r.get("stage") == "discovery")
+            assert disc["details"]["total_ask_calls"] == 5
+            assert disc["details"]["questions_asked"] == 2
         finally:
             await gw.aclose()
             store.close()

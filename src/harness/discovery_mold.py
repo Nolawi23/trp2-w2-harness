@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from harness.llm_gateway import LLMGateway
 from harness.redaction import redact_data
@@ -25,35 +29,77 @@ TARGET_DISCOVERY_QUESTIONS = 52
 MAX_DISCOVERY_ROUNDS = 4
 
 _DEFLECTION_RE = re.compile(
-    r"(?:what would you like to know|how can i help|ask me about|happy to help|what can i tell you|"
-    r"i look after our office customers|sunday evenings bring the most tickets|"
-    r"most tickets are skips,\s*pauses and address changes)",
+    r"(?:what would you like to know|how can i help|ask me about|happy to help|what can i tell you)",
     re.IGNORECASE,
 )
 
+_TRANSIENT_ASK_TOKENS: tuple[str, ...] = (
+    "500",
+    "502",
+    "503",
+    "504",
+    "timeout",
+    "timed out",
+    "service_unavailable",
+    "temporarily_unavailable",
+)
 
-def load_question_bank(path: Path) -> list[dict[str, Any]]:
-    """Zero-dependency loader for simple list-of-mappings YAML question banks."""
-    items: list[dict[str, Any]] = []
+
+def _is_transient_ask_error(exc: Exception) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _TRANSIENT_ASK_TOKENS)
+
+
+def load_question_bank_config(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Zero-dependency loader for YAML question banks (supports flat list OR {background_lines, questions})."""
+    questions: list[dict[str, Any]] = []
+    background_lines: list[str] = []
+    section = "questions"
     cur: dict[str, Any] | None = None
+
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("- "):
+        if line == "background_lines:":
             if cur:
-                items.append(cur)
-            cur = {}
+                questions.append(cur)
+                cur = None
+            section = "background_lines"
+            continue
+        if line == "questions:":
+            if cur:
+                questions.append(cur)
+                cur = None
+            section = "questions"
+            continue
+        if line.startswith("- "):
             rest = line[2:].strip()
+            if section == "background_lines":
+                val = str(_parse_yaml_scalar(rest)).strip()
+                if val:
+                    background_lines.append(val)
+                continue
+            if cur:
+                questions.append(cur)
+            cur = {}
             if ":" in rest:
                 k, v = rest.split(":", 1)
                 cur[k.strip()] = _parse_yaml_scalar(v.strip())
-        elif ":" in line and cur is not None:
+        elif ":" in line and section == "questions" and cur is not None:
             k, v = line.split(":", 1)
             cur[k.strip()] = _parse_yaml_scalar(v.strip())
     if cur:
-        items.append(cur)
-    return items
+        questions.append(cur)
+    return questions, background_lines
+
+
+def load_question_bank(path: Path) -> list[dict[str, Any]]:
+    """Load prioritized question entries from a YAML question bank file."""
+    questions, _ = load_question_bank_config(path)
+    return questions
 
 
 def _parse_yaml_scalar(val: str) -> Any:
@@ -73,15 +119,20 @@ def _normalize_reply(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
-def _is_greeting_or_background(reply: str) -> bool:
+def _is_greeting_or_background(reply: str, background_lines: Sequence[str] = ()) -> bool:
     clean = (reply or "").strip()
     if not clean or len(clean) < 25:
         return True
+    norm = _normalize_reply(clean)
+    for bg in background_lines:
+        bg_norm = _normalize_reply(bg)
+        if bg_norm and bg_norm in norm:
+            return True
     return bool(_DEFLECTION_RE.search(clean)) and len(clean) < 160
 
 
 def _build_detail_followup(persona_id: str, topic: str, reply: str) -> str | None:
-    """Build ONE single-topic plain-business follow-up naming an exact detail from a novel reply."""
+    """Build ONE single-topic, single-question follow-up naming an exact detail from a novel reply."""
     text = (reply or "").strip()
     if not text:
         return None
@@ -89,7 +140,7 @@ def _build_detail_followup(persona_id: str, topic: str, reply: str) -> str | Non
     m_amt = re.search(r"(?:€|£|\$)\s?\d+(?:[.,]\d+)?|\b\d+\s*(?:euro|euros|eur|pound|pounds|dollar|dollars)\b", text, re.IGNORECASE)
     if m_amt:
         amt = m_amt.group(0).strip()
-        return f"For the exact {amt} amount you mentioned, does {amt} itself trigger that rule or only amounts strictly above {amt}?"[:195]
+        return f"Does {amt} itself trigger that rule, or only amounts strictly above {amt}?"[:195]
 
     m_chan = re.search(
         r"#([a-z0-9][a-z0-9_-]{1,32})|\b([a-z0-9][a-z0-9_-]{2,32})\s+channel\b|\bchannel\s+['\"`]?([a-z0-9][a-z0-9_-]{2,32})['\"`]?\b",
@@ -98,29 +149,26 @@ def _build_detail_followup(persona_id: str, topic: str, reply: str) -> str | Non
     )
     if m_chan:
         ch = (m_chan.group(1) or m_chan.group(2) or m_chan.group(3) or "").strip()
-        return f"When we post or request in the {ch} channel, what exact details should we include and what status should the ticket stay in?"[:195]
+        return f"What exact details should we include when posting in the {ch} channel?"[:195]
 
     m_time = re.search(r"\b(\d{1,2}:\d{2}|\d+\s*(?:hours?|days?|weeks?))\b", text, re.IGNORECASE)
     if m_time:
         tm = m_time.group(1).strip()
-        return f"At the exact {tm} boundary you mentioned, does a request right on {tm} still count as in time or as late?"[:195]
-
-    if re.search(r"\bapprov", text, re.IGNORECASE):
-        return "If that approval is rejected, what exact reply and ticket status should we give the customer?"
+        return f"Does a request right at {tm} still count as in time?"[:195]
 
     if re.search(r"\b(merge|duplicate)\b", text, re.IGNORECASE):
-        return "When we merge a duplicate ticket, should we reply only on the original ticket and leave the duplicate closed with no reply?"
+        return "Should we leave the merged duplicate ticket closed with no reply?"
 
     if re.search(r"\ballerg", text, re.IGNORECASE):
-        return "If a requested meal contains a customer's allergen, should we refuse the swap, escalate to a person, or suggest an alternative?"
+        return "Should we block a meal swap that contains a customer allergen?"
 
     if re.search(r"\boffice\b|\binvoice", text, re.IGNORECASE):
-        return "For office accounts on invoices, which team chat channel should we notify and what ticket status should we set?"
+        return "Which team chat channel should we notify for office invoice issues?"
 
     if re.search(r"\bpacking report\b|\breport\b", text, re.IGNORECASE):
-        return "For the weekly packing report, what exact counts or summary lines must be in the report text?"
+        return "What exact counts must go into the weekly packing report?"
 
-    return f"For {topic.replace('_', ' ')}, are there any exceptions, exact limits, or required ticket statuses we should know?"[:195]
+    return f"Are there any exceptions to the {topic.replace('_', ' ')} rule?"[:195]
 
 _MOLD_SYSTEM_PROMPT = """You are a senior software specification architect building a versioned Product Mold from client discovery evidence.
 
@@ -142,7 +190,7 @@ _GAP_PLANNER_PROMPT = """You are planning targeted SINGLE-TOPIC discovery questi
 Each persona ONLY knows their own operational domain and answers best when asked ONE short, concrete business question (<= 180 chars, never combine multiple topics).
 
 CRITICAL RULES:
-1. Match EVERY question to the specific persona's `display_name` and `role` (e.g. ask kitchen/ops about cutoffs, packing, reports, allergens, meal swaps; ask accounts about refunds, credits, approval limits, channels, invoices; ask office/account managers about office customers, office orders, special handling; ask customer care about replies, signatures, ticket statuses, duplicate tickets/merging, skips/pauses/cancels/address changes, escalations).
+1. Match EVERY question to the specific persona's `display_name` and `role` (e.g. ask operations staff about cutoffs, fulfillment, reports, and item constraints; ask finance/accounts about refunds, credits, approval limits, channels, and invoices; ask account managers about business/segment accounts; ask customer care about replies, signatures, ticket statuses, duplicate tickets, and escalations).
 2. NEVER ask business personas low-level software/API questions ("idempotency keys", "network timeouts", "webhook duplicates", "minor currency units", "JSON schemas"). Ask ONLY business rules, thresholds, exceptions, channels, cutoffs, workflows, reports, and edge cases!
 3. Policy pages often contain OUT-OF-DATE rules — explicitly verify each policy claim with the responsible persona.
 4. Inspect EVERY tool in `app_tools` (e.g., merge, address updates, subscription skip/pause/cancel/swap, refunds, credits, approvals, teamchat posts, scheduled reports, final_sale/gift_card flags) and ensure EVERY operational capability and brief topic has concrete rules clarified.
@@ -244,6 +292,7 @@ async def run_live_discovery(
     max_questions: int = DEFAULT_DISCOVERY_CALL_CAP,
     question_bank_path: Path | None = None,
     max_duration_s: float = DEFAULT_DISCOVERY_TIMEOUT_S,
+    ask_retry_delay_s: float = 2.0,
 ) -> DiscoveryBundle:
     """Run generic live discovery: view + policy_read + question-bank or multi-pass ask_person."""
     started_at = utc_now_iso()
@@ -315,21 +364,30 @@ async def run_live_discovery(
         key = (persona_id.strip().lower(), q_clean.lower())
         if not q_clean or key in asked_pairs:
             return None
-        asked_pairs.add(key)
-        total_ask_calls += 1
-        try:
-            ans = unwrap_world_response(
-                "ask_person",
-                await world_client.call_ask_person(persona_id=persona_id, question=q_clean),
-            )
-            idx = len(qa) + 1
-            rec = {"index": idx, "persona_id": persona_id, "source": source, "question": q_clean, "answer": ans}
-            qa.append(rec)
-            store.append_conversation_log(run_id, {"order_id": order_id, "kind": "ask_person", **rec})
-            return rec
-        except Exception as exc:
-            logger.warning("ask_person(%s) failed: %s", persona_id, exc)
-            return None
+
+        for attempt in (1, 2):
+            if not _budget_ok():
+                return None
+            total_ask_calls += 1
+            try:
+                ans = unwrap_world_response(
+                    "ask_person",
+                    await world_client.call_ask_person(persona_id=persona_id, question=q_clean),
+                )
+                asked_pairs.add(key)
+                idx = len(qa) + 1
+                rec = {"index": idx, "persona_id": persona_id, "source": source, "question": q_clean, "answer": ans}
+                qa.append(rec)
+                store.append_conversation_log(run_id, {"order_id": order_id, "kind": "ask_person", **rec})
+                return rec
+            except Exception as exc:
+                logger.warning("ask_person(%s) attempt %d failed: %s", persona_id, attempt, exc)
+                if attempt == 1 and _is_transient_ask_error(exc) and _budget_ok():
+                    if ask_retry_delay_s > 0:
+                        await asyncio.sleep(ask_retry_delay_s)
+                    continue
+                return None
+        return None
 
     def _extract_reply_text(ans: Any) -> str:
         if isinstance(ans, dict):
@@ -342,37 +400,57 @@ async def run_live_discovery(
     followups_asked = 0
 
     if question_bank_path is not None and question_bank_path.exists():
-        # A2: Priority-ordered question bank with ONE single-topic follow-up on novel substantive replies
-        bank = load_question_bank(question_bank_path)
-        seen_replies: set[str] = set()
-        asked_topics: set[tuple[str, str]] = set()
-        for entry in bank:
-            if not _budget_ok():
-                break
+        # A2 + C1 review: Priority-ordered question bank with slot reservation for all primaries
+        raw_bank, background_lines = load_question_bank_config(question_bank_path)
+        valid_entries: list[dict[str, Any]] = []
+        seen_bank_keys: set[tuple[str, str]] = set()
+        for entry in raw_bank:
             pid = str(entry.get("persona") or entry.get("persona_id") or "").strip()
             topic = str(entry.get("topic") or "general").strip()
             q = str(entry.get("question") or "").strip()
-            allow_followup = entry.get("allow_followup", True) is not False
             if not pid or not q or (valid_pids and pid not in valid_pids):
                 continue
+            tk = (pid.lower(), topic.lower())
+            if tk in seen_bank_keys:
+                continue
+            seen_bank_keys.add(tk)
+            valid_entries.append({"persona": pid, "topic": topic, "question": q, "allow_followup": entry.get("allow_followup", True) is not False})
+
+        seen_replies: set[str] = set()
+        asked_topics: set[tuple[str, str]] = set()
+        for idx, entry in enumerate(valid_entries):
+            if not _budget_ok():
+                break
+            pid = entry["persona"]
+            topic = entry["topic"]
+            q = entry["question"]
+            allow_followup = entry["allow_followup"]
             topic_key = (pid.lower(), topic.lower())
             if topic_key in asked_topics:
                 continue
-            asked_topics.add(topic_key)
 
             rec = await _ask(pid, q, f"bank:{topic}")
             if rec is None:
+                # C1 #2: topic counts as asked ONLY once a reply arrives
                 continue
+            asked_topics.add(topic_key)
+
             rep = _extract_reply_text(rec.get("answer"))
             norm = _normalize_reply(rep)
             is_repeat = bool(norm and norm in seen_replies)
-            is_bg = _is_greeting_or_background(rep)
+            is_bg = _is_greeting_or_background(rep, background_lines)
             if norm:
                 seen_replies.add(norm)
             if not is_repeat and not is_bg:
                 seen_substantive.setdefault(pid, set()).add(norm)
-                # Novel substantive reply -> ask ONE single-topic follow-up on the exact detail it names
-                if allow_followup and _budget_ok():
+                # C1 #1: reserve slots for all unasked bank primaries before spending a follow-up!
+                remaining_primaries = sum(
+                    1
+                    for later in valid_entries[idx + 1 :]
+                    if (later["persona"].lower(), later["topic"].lower()) not in asked_topics
+                )
+                can_followup = (call_cap - total_ask_calls - 1) >= remaining_primaries
+                if allow_followup and _budget_ok() and can_followup:
                     fu_q = _build_detail_followup(pid, topic, rep)
                     if fu_q:
                         fu_rec = await _ask(pid, fu_q, f"followup:{topic}")
@@ -380,7 +458,7 @@ async def run_live_discovery(
                             followups_asked += 1
                             fu_rep = _extract_reply_text(fu_rec.get("answer"))
                             fu_norm = _normalize_reply(fu_rep)
-                            if fu_norm and fu_norm not in seen_replies and not _is_greeting_or_background(fu_rep):
+                            if fu_norm and fu_norm not in seen_replies and not _is_greeting_or_background(fu_rep, background_lines):
                                 seen_substantive.setdefault(pid, set()).add(fu_norm)
                             if fu_norm:
                                 seen_replies.add(fu_norm)
