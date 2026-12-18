@@ -20,31 +20,34 @@ from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Live-verified models (smoke-tested 18 Dec 14:17 EAT):
-# - Dropped openrouter/google/gemma-4-26b-a4b-it:free (429), openrouter/z-ai/glm-5.3:free (429),
-#   openrouter/nvidia/nemotron-3.5-lightning:free (empty), gemini-2.5-* (404), llama-3.3-70b (absent on Groq).
-# - Active Groq (100 RPD, 8k TPM): openai/gpt-oss-120b (371ms), qwen/qwen3.8-27b (654ms) -> ideal for single-shot Examiner/Planner!
-# - Active Gemini (high TPM): gemini-3-flash-preview (1.3s), gemini-3.5-flash-lite (0.5s), gemini-3.1-flash-lite (1.0s) -> ideal for multi-turn Builder!
-# - Active OpenRouter ($0): nvidia/nemotron-3-ultra-550b-a55b:free (1.2s with reasoning.effort=minimal).
+# Live-verified models (updated 18 Dec 14:55 EAT after measured quotas & thinkingConfig check):
+# - DROPPED groq/qwen/qwen3.8-27b from codegen/examiner: enforced OTPM=1000 (cannot output >1k tokens/min).
+# - DROPPED openrouter gemma-4-26b (429), glm-5.3 (429), nemotron-3.5-lightning (empty), gemini-2.5-* (404).
+# - ROUTING UPDATE (18 Dec 14:55): gemini-3-flash-preview hit free daily RPD 429 during Rehearsal #3;
+#   moved gemini-3.5-flash-lite & gemini-3.1-flash-lite & gemini-flash-lite-latest ahead + added
+#   per-instance _quota_exhausted skip + thinkingBudget=1024 / maxOutputTokens>=16384 for Gemini 3.
 DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3-flash-preview"),
     ("gemini", "gemini-3.5-flash-lite"),
     ("gemini", "gemini-3.1-flash-lite"),
+    ("gemini", "gemini-flash-lite-latest"),
+    ("gemini", "gemini-3-flash-preview"),
     ("groq", "openai/gpt-oss-120b"),
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
     ("groq", "openai/gpt-oss-120b"),
-    ("groq", "qwen/qwen3.8-27b"),
     ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     ("gemini", "gemini-3.5-flash-lite"),
+    ("gemini", "gemini-3.1-flash-lite"),
+    ("gemini", "gemini-flash-lite-latest"),
 )
 
 DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3-flash-preview"),
-    ("groq", "openai/gpt-oss-120b"),
     ("gemini", "gemini-3.5-flash-lite"),
-    ("groq", "qwen/qwen3.8-27b"),
+    ("gemini", "gemini-3.1-flash-lite"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-flash-lite-latest"),
+    ("gemini", "gemini-3-flash-preview"),
 )
 
 DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
@@ -53,10 +56,18 @@ DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
 class LLMGatewayError(RuntimeError):
     """Raised when an LLM request fails after bounded retries."""
 
-    def __init__(self, provider: str, model: str, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        message: str,
+        status_code: int | None = None,
+        retry_after_s: float | None = None,
+    ) -> None:
         self.provider = provider
         self.model = model
         self.status_code = status_code
+        self.retry_after_s = retry_after_s
         super().__init__(f"[{provider}/{model}] {redact_string(message)}")
 
 
@@ -170,11 +181,12 @@ class LLMGateway:
         self._provider_locks: dict[str, asyncio.Lock] = {}
         self._last_call_ts: dict[str, float] = {}
         self._min_interval_s: dict[str, float] = {
-            "gemini": 0.4,
-            "groq": 0.5,
-            "openrouter": 1.2,
+            "gemini": 3.5,
+            "groq": 3.0,
+            "openrouter": 1.5,
             "openai": 0.2,
         }
+        self._quota_exhausted: set[tuple[str, str]] = set()
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -218,7 +230,10 @@ class LLMGateway:
         else:
             specs = list(DEFAULT_PLANNER_SPECS)
         available = [(p, m) for p, m in specs if self.has_provider(p)]
-        return available or specs
+        if not available:
+            return specs
+        healthy = [pair for pair in available if pair not in self._quota_exhausted]
+        return healthy or available
 
     async def _rate_limit(self, provider: str) -> None:
         lock = self._provider_locks.setdefault(provider, asyncio.Lock())
@@ -386,9 +401,20 @@ class LLMGateway:
                 return resp
             except LLMGatewayError as exc:
                 last_exc = exc
+                msg_low = str(exc).lower()
+                # Fast-fail daily quota exhaustion or 413 payload-too-large to the next provider immediately
+                if "exceeded your current quota" in msg_low:
+                    self._quota_exhausted.add((provider, model))
+                    break
+                if exc.status_code == 413:
+                    break
                 retryable = exc.status_code in (429, 500, 502, 503, 504)
                 if retryable and attempt < self._max_retries:
-                    delay = min(12.0, (1.5 ** attempt) + random.uniform(0.1, 0.5))
+                    delay = (
+                        min(20.0, max(1.0, exc.retry_after_s))
+                        if exc.retry_after_s is not None
+                        else min(15.0, (2.0 ** attempt) + random.uniform(0.2, 0.8))
+                    )
                     await asyncio.sleep(delay)
                     continue
                 break
@@ -469,10 +495,13 @@ class LLMGateway:
                 else:
                     contents.append({"role": "user", "parts": [fr_part]})
 
+        out_tokens = max(max_tokens, 16384) if "gemini-3" in model else max_tokens
         gen_cfg: dict[str, Any] = {
             "temperature": temperature,
-            "maxOutputTokens": max_tokens,
+            "maxOutputTokens": out_tokens,
         }
+        if "gemini-3" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1024}
         if json_mode and not tools:
             gen_cfg["responseMimeType"] = "application/json"
 
@@ -607,7 +636,7 @@ class LLMGateway:
                     }
                 )
 
-        max_tok = min(max_tokens, 4096) if provider == "groq" else min(max_tokens, 8192)
+        max_tok = min(max_tokens, 3200) if provider == "groq" else min(max_tokens, 8192)
         body: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
@@ -640,7 +669,11 @@ class LLMGateway:
             json=body,
         )
         if resp.status_code != 200:
-            raise LLMGatewayError(provider, model, f"HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code)
+            ra_hdr = resp.headers.get("retry-after") or ""
+            ra_s = float(ra_hdr) if ra_hdr.replace(".", "", 1).isdigit() else None
+            raise LLMGatewayError(
+                provider, model, f"HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code, retry_after_s=ra_s
+            )
 
         data = resp.json()
         choices = data.get("choices") or []

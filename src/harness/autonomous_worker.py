@@ -227,6 +227,10 @@ class AutonomousOrderWorker:
                     run_id=run_id,
                     order_id=order_id,
                 )
+                self.store.append_conversation_log(
+                    run_id,
+                    {"order_id": order_id, "kind": "practice_samples", "practice_samples": bundle.practice_samples},
+                )
                 self._bundles[product_id] = bundle
 
             # 2. Mold Synthesis

@@ -120,8 +120,8 @@ def _harvest_sample_ids(obj: Any, bucket: dict[str, list[str]], *, depth: int = 
             kl = str(k).lower()
             if isinstance(v, str) and v.strip():
                 val = v.strip()
-                if kl in ("ticket_id", "id") and re.match(r"^[A-Za-z]{1,6}[-_]\d+", val):
-                    if kl == "ticket_id" or val.upper().startswith(("TK", "TKT", "TCK")):
+                if kl in ("ticket_id", "id") and re.match(r"^[A-Za-z]{1,6}[-_][A-Za-z0-9]+$", val):
+                    if kl == "ticket_id" or val.upper().startswith(("TK", "TKT", "TCK", "PR")):
                         bucket.setdefault("ticket_id", []).append(val)
                     elif val.upper().startswith(("HO", "ORD", "LP", "O-")):
                         bucket.setdefault("order_id", []).append(val)

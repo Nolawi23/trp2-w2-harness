@@ -399,6 +399,7 @@ class DeterministicScaffolder:
                 "    await ctx.world.call_tool(tool_name, args_dict)  # ASYNC\n"
                 "    ctx.make_idempotency_key(operation, entity_id, sub_id=None)  # SYNC (version-free!)\n"
                 "    ctx.strip_prompt_injection(raw_text) -> (clean_text, detected, note)  # SYNC\n"
+                "    ctx.days_between(start_date_or_iso, virtual_now_iso) -> int | None  # SYNC, tz-safe!\n"
                 "    ctx.state.* methods are ALL SYNCHRONOUS (never await!):\n"
                 "      ctx.state.get_entity_decision(entity_id) -> dict | None\n"
                 "      ctx.state.save_entity_decision(entity_id=..., policy_version=..., action=..., amount_cents=..., target_status=..., deliver_status=..., summary=..., rules=[...])\n"
@@ -416,6 +417,85 @@ class DeterministicScaffolder:
                 '    return {"ok": True, "processed": True}\n',
                 encoding="utf-8",
             )
+
+        # Write client-agnostic runtime smoke test (re-written per version using real mold + practice_samples)
+        (tests_dir / "test_sdk_smoke.py").write_text(
+            '"""Harness-generated client-agnostic smoke test catching runtime crashes before Examiner."""\n'
+            "from __future__ import annotations\n\n"
+            "import asyncio\n"
+            "import json\n"
+            "from pathlib import Path\n"
+            "from typing import Any\n\n"
+            "from app import handler\n"
+            "from app.server import ProductContext\n"
+            "from app.state_client import ProductStateClient\n\n\n"
+            "class _SmokeWorld:\n"
+            "    def __init__(self, samples: dict[str, Any]) -> None:\n"
+            "        self.samples = samples\n"
+            "        self.calls: list[tuple[str, dict[str, Any]]] = []\n\n"
+            "    async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:\n"
+            "        self.calls.append((name, dict(args)))\n"
+            "        for k, v in args.items():\n"
+            "            if k.endswith('_id') and (v is None or str(v).strip() == ''):\n"
+            "                raise RuntimeError(f'Empty identifier {k!r} passed to {name}')\n"
+            "        rec = self.samples.get(name)\n"
+            "        if isinstance(rec, dict) and isinstance(rec.get('response_sample'), dict):\n"
+            "            return json.loads(json.dumps(rec['response_sample']))\n"
+            "        if 'approval' in name:\n"
+            "            return {'approval_id': 'AP-SMOKE-1', 'status': 'pending'}\n"
+            "        return {'ok': True}\n\n\n"
+            "def _make_ctx(tmp_path: Path) -> ProductContext:\n"
+            "    mold_files = sorted((Path(__file__).resolve().parent.parent / 'mold').glob('v*.json'))\n"
+            "    mold = json.loads(mold_files[-1].read_text(encoding='utf-8'))\n"
+            "    samples = ((mold.get('practice_samples') or {}).get('samples') or {})\n"
+            "    state = ProductStateClient(tmp_path / 'smoke.sqlite', run_id='smoke', product_id=str(mold['product_id']))\n"
+            "    return ProductContext(\n"
+            "        product_id=str(mold['product_id']),\n"
+            "        run_id='smoke',\n"
+            "        version=str(mold['version']),\n"
+            "        commit_sha='smoke',\n"
+            "        mold=mold,\n"
+            "        world=_SmokeWorld(samples),  # type: ignore[arg-type]\n"
+            "        state=state,\n"
+            "    )\n\n\n"
+            "def test_sdk_smoke_schedule_and_sample_deliver(tmp_path: Path) -> None:\n"
+            "    ctx = _make_ctx(tmp_path)\n"
+            "    try:\n"
+            "        vnow = str(ctx.mold.get('virtual_now') or '2026-12-15T12:00:00Z')\n"
+            "        r_sched = asyncio.run(handler.handle_deliver({\n"
+            "            'product_id': ctx.product_id, 'request_id': 'sm-sched', 'kind': 'schedule.daily_summary',\n"
+            "            'virtual_now': vnow, 'policy_version': ctx.version, 'payload': {},\n"
+            "        }, ctx))\n"
+            "        assert isinstance(r_sched, dict) and r_sched.get('status') in ('handled', 'deferred')\n\n"
+            "        samples = ((ctx.mold.get('practice_samples') or {}).get('samples') or {})\n"
+            "        sample_payload: dict[str, Any] = {}\n"
+            "        for rec in samples.values():\n"
+            "            if isinstance(rec, dict) and isinstance(rec.get('arguments'), dict):\n"
+            "                for k, v in rec['arguments'].items():\n"
+            "                    if k.endswith('_id') and isinstance(v, str) and v:\n"
+            "                        sample_payload.setdefault(k, v)\n"
+            "        if sample_payload:\n"
+            "            kind = ((ctx.mold.get('event_kinds') or {}).get('deliver') or ['ticket.created'])[0]\n"
+            "            r_sample = asyncio.run(handler.handle_deliver({\n"
+            "                'product_id': ctx.product_id, 'request_id': 'sm-sample', 'kind': kind,\n"
+            "                'virtual_now': vnow, 'policy_version': ctx.version, 'payload': sample_payload,\n"
+            "            }, ctx))\n"
+            "            assert isinstance(r_sample, dict) and r_sample.get('status') in ('handled', 'deferred')\n\n"
+            "        # Missing/empty secondary IDs must never crash by calling *_get_* with empty string\n"
+            "        r_empty = asyncio.run(handler.handle_deliver({\n"
+            "            'product_id': ctx.product_id, 'request_id': 'sm-empty', 'kind': 'ticket.created',\n"
+            "            'virtual_now': vnow, 'policy_version': ctx.version, 'payload': {'ticket_id': 'SM-NO-ORDER', 'order_id': ''},\n"
+            "        }, ctx))\n"
+            "        assert isinstance(r_empty, dict) and r_empty.get('status') in ('handled', 'deferred')\n\n"
+            "        r_wh = asyncio.run(handler.handle_webhook({\n"
+            "            'outbox_id': 1, 'webhook_id': 'wh-sm-1', 'event_type': 'approval.decided',\n"
+            "            'payload': {'type': 'approval.decided', 'data': {'approval_id': 'UNKNOWN-AP', 'status': 'approved'}},\n"
+            "        }, ctx))\n"
+            "        assert isinstance(r_wh, dict)\n"
+            "    finally:\n"
+            "        ctx.state.close()\n",
+            encoding="utf-8",
+        )
 
         _run_git(product_root, ["add", "-A"], author_name=self.author_name, author_email=self.author_email)
         status_out = _run_git(product_root, ["status", "--porcelain"], author_name=self.author_name, author_email=self.author_email)
@@ -486,8 +566,127 @@ class BuildResult:
     summary: str
 
 
+def _compact_mold_for_coder(mold: dict[str, Any]) -> dict[str, Any]:
+    """Return a token-lean view of the Mold (<= ~3000 tokens) preserving all rules, schemas, and practice samples."""
+    tools = []
+    for t in (mold.get("world_tools") or {}).get("app_tools") or []:
+        if not isinstance(t, dict):
+            continue
+        schema = t.get("inputSchema") or {}
+        req = schema.get("required") or []
+        props_raw = schema.get("properties") or {}
+        props_brief: dict[str, Any] = {}
+        for pk, pv in props_raw.items():
+            if isinstance(pv, dict) and pv.get("enum"):
+                props_brief[pk] = {"enum": pv["enum"]}
+            elif isinstance(pv, dict):
+                props_brief[pk] = pv.get("type", "any")
+        tools.append(
+            {
+                "name": t.get("name"),
+                "desc": str(t.get("description") or "")[:180],
+                "required": req,
+                "props": props_brief,
+            }
+        )
+    out = {
+        "product_id": mold.get("product_id"),
+        "version": mold.get("version"),
+        "client_name": mold.get("client_name"),
+        "money_unit": mold.get("money_unit"),
+        "timezone": mold.get("timezone"),
+        "pin_existing_entities": mold.get("pin_existing_entities", True),
+        "side_effect_order": mold.get("side_effect_order"),
+        "approval": mold.get("approval"),
+        "reply_style": mold.get("reply_style"),
+        "rules": mold.get("rules"),
+        "defaults": mold.get("defaults"),
+        "change_diff": mold.get("change_diff"),
+        "world_tools": {
+            "app_tool_names": [t["name"] for t in tools if t.get("name")],
+            "app_tools": tools,
+        },
+    }
+    if mold.get("practice_samples"):
+        out["practice_samples"] = mold["practice_samples"]
+    return out
+
+
+_CODEGEN_TEXT_SYSTEM = """You are `builtin-coder`, a senior Python software engineer writing deterministic production code for an isolated product workspace.
+
+OUTPUT FORMAT (STRICT — NO JSON WRAPPING!):
+Output each file as a fenced block prefixed by an exact header line:
+=== FILE: app/policy_engine.py ===
+```python
+# complete python source
+```
+=== FILE: app/extractor.py ===
+```python
+# complete python source
+```
+NEVER wrap Python files inside JSON strings. Only output files under `app/` or `tests/`.
+
+EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
+1. NEVER modify SDK files (`app/server.py`, `app/world_rpc.py`, `app/state_client.py`, `app/prompt_guard.py`, `app/__init__.py`).
+2. IMPLEMENT EVERY SINGLE RULE in `mold["rules"]` completely and deterministically! NEVER write generic placeholders or skip rules. NEVER silently swallow exceptions with `except Exception: pass` around world calls or parsing!
+3. `handle_deliver(event, ctx)` receives:
+   `event = {"product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str, "policy_version": str, "payload": dict}`
+   - `event["kind"]` is the domain event type (e.g. `"ticket.created"`, `"ticket.updated"`, `"schedule.daily_summary"` — NEVER literally `"deliver"`!).
+   - If `kind.startswith("schedule.")`, return `{"status": "handled", "served_by_version": ctx.version, "summary": f"acknowledged {kind}"}`.
+   - Otherwise, read fields from `payload = event.get("payload") or {}` (e.g. `payload.get("ticket_id")`, `payload.get("order_id")`) and time from `event["virtual_now"]` (NO `ctx.virtual_now`!).
+   - Read live Mold settings from `ctx.mold` (`ctx.mold["world_tools"]["app_tool_names"]`, `ctx.mold["approval"]`, `ctx.mold["reply_style"]`, etc. — note `app_tools` lives under `ctx.mold["world_tools"]`, NOT top-level `ctx.mold["app_tools"]`!).
+4. `handle_webhook(event, ctx)` receives:
+   `event = {"outbox_id": int, "webhook_id": str, "event_type": str, "payload": {"type": str, "data": dict}}`
+5. ALL `ctx.state.*` methods are SYNCHRONOUS (NEVER `await` them!):
+   - `ctx.state.get_entity_decision(entity_id) -> dict | None`
+   - `ctx.state.save_entity_decision(entity_id=..., policy_version=..., action=..., amount_cents=..., target_status=..., deliver_status=..., summary=..., rules=[...])`
+   - `ctx.state.save_approval_intent(intent_key=..., ticket_id=..., order_id=..., line_id=..., policy_version=..., action=..., amount_cents=..., reason=..., rules=[...])`
+   - `ctx.state.bind_approval_id(intent_key=..., approval_id=...)`
+   - `ctx.state.get_pending_approval(approval_id) -> dict | None`
+   - `ctx.state.find_pending_approval_by_subject(subject) -> dict | None`
+   - `ctx.state.mark_approval_decided(approval_id, status)`
+6. `ctx.strip_prompt_injection(raw_text)` RETURNS A 3-TUPLE:
+   `clean_text, injection_detected, injection_note = ctx.strip_prompt_injection(raw_text)`
+   ALWAYS unpack all 3 elements — NEVER treat its return value as a `str`!
+   AND for calendar-day differences, ALWAYS use `ctx.days_between(start_date_or_iso, event["virtual_now"])` (SYNC, returns `int | None`, timezone-aware using `ctx.mold["timezone"]`, day 0 = delivery day)! NEVER subtract a naive `YYYY-MM-DD` `datetime` from an aware `...Z` `datetime` (that raises `TypeError`!).
+7. ONLY `await ctx.world.call_tool(tool_name, args_dict)` is ASYNC!
+   - Use ONLY exact tool names & parameter names listed in `mold["world_tools"]["app_tools"]` (NEVER invent names like `slack_request_approval`!).
+   - READ `mold["practice_samples"]` CAREFULLY and match its EXACT JSON field names (e.g., if `practice_samples` shows `"paid"`, `"remaining"`, `"gift"`, `"parts"`, `"delivered_on"`, `"count"`, use those EXACT keys — NEVER invent `"price"` or `"is_gift"`!).
+   - Defensively unwrap optional wrappers:
+     * ticket text: `raw_text = tk.get("text") or (tk.get("ticket") or {}).get("text") or ""`
+     * ticket meta: `tk_meta = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else tk`
+     * order object: `order = od.get("order") if isinstance(od.get("order"), dict) else od`
+     * order lines: handle BOTH dict `{"L1": {...}, "SHIP": {...}}` AND list `[{...}]`! Separate item line(s) from `"SHIP"` line.
+   - NEVER call any `*_get_*` tool with an empty/None ID! If `order_id` is empty/None on the event payload, check `tk_meta.get("order_id")`, parse any order ID from `clean_text`, or call a `*_find_*` lookup tool with customer/email if available; if still not found, follow the Mold's identification/escalation rule (e.g., ask customer and set `waiting_on_customer`) instead of calling `*_get_order("")`!
+   - Use `ctx.make_idempotency_key(op, entity_id, sub_id=None)` for ALL mutating calls (NEVER include `request_id` or `ctx.version`).
+8. EXACT ARITHMETIC & SAFETY:
+   - Use `Decimal` (`ROUND_HALF_UP`) or exact integer cents (`money_unit`), NEVER floats for money.
+   - ALWAYS compute elapsed days from `event["virtual_now"]` via `ctx.days_between(...)` (or compare `.date()` objects in the Mold timezone; day of delivery = day 0).
+   - Read approval channel safely as `channel = str((ctx.mold.get("approval") or {}).get("channel") or "").lstrip("#")` (NEVER call `.lstrip()` on the `approval` dict!).
+   - Before calling approval tool: call `ctx.state.save_approval_intent(...)`, call the exact approval tool from `world_tools` with exact required args (e.g., `channel`, `subject`, `amount`, `reason`, `idempotency_key`), call `ctx.state.bind_approval_id(...)`, post internal note if tool exists, save entity decision with `deliver_status="deferred"`, and return `{"status": "deferred", "served_by_version": ctx.version, "summary": ...}` (do NOT mark ticket `solved` or `with_person` yet!).
+   - On `handle_deliver` re-send (existing `ctx.state.get_entity_decision(entity_id)`): immediately return `{"status": prior["deliver_status"], "served_by_version": ctx.version, "summary": prior["summary"]}` with ZERO world tool calls!
+   - On `handle_webhook` `approval.decided`: look up pending approval by `approval_id` (or `subject`); if None return `{"ok": False, "retry": True}`; if already decided (`status not in ("pending", "intent_pending")`) return `{"ok": True, "duplicate": True}`; if approved execute deferred money/label/reply/status calls idempotently, call `ctx.state.mark_approval_decided(ap_id, "approved")`, update `save_entity_decision` with `deliver_status="handled"`."""
+
+
+_FILE_BLOCK_RE = re.compile(
+    r"(?:===\s*FILE:\s*|#{1,4}\s*(?:File:\s*)?`?|\*\*`?)((?:app|tests)/[A-Za-z0-9_./-]+\.py)`?(?:\s*===|\*\*)?\s*\n```(?:python|py)?\s*\n(.*?)```",
+    re.DOTALL,
+)
+
+
+def _parse_fenced_files(text: str) -> dict[str, str]:
+    """Extract {path: source} pairs from `=== FILE: ... ===` fenced code blocks."""
+    out: dict[str, str] = {}
+    for m in _FILE_BLOCK_RE.finditer(text or ""):
+        rel = m.group(1).strip().lstrip("./")
+        code = m.group(2)
+        if rel and code.strip():
+            out[rel] = code.rstrip() + "\n"
+    return out
+
+
 class BuiltinCoder:
-    """Registered harness #2: builtin-coder multi-turn tool-calling agent inside BuilderToolSandbox."""
+    """Registered harness #2: modular low-token builtin-coder writing & testing strictly inside BuilderToolSandbox."""
 
     def __init__(
         self,
@@ -502,6 +701,76 @@ class BuiltinCoder:
         self.author_name = author_name
         self.author_email = author_email
 
+    def _apply_file_bundle(self, sandbox: BuilderToolSandbox, bundle: Any) -> list[str]:
+        if not isinstance(bundle, dict):
+            raise ValueError("Codegen output must map relative paths to source strings")
+        written: list[str] = []
+        for path_str, content in bundle.items():
+            if not isinstance(path_str, str) or not isinstance(content, str):
+                continue
+            clean_p = path_str.strip().lstrip("./")
+            if clean_p in PROTECTED_SDK_REL_PATHS or clean_p == "tests/test_sdk_smoke.py":
+                continue
+            if not (clean_p.startswith("app/") or clean_p.startswith("tests/")):
+                continue
+            res = sandbox.write_file(clean_p, content)
+            if res.get("ok"):
+                written.append(clean_p)
+        if not written:
+            raise ValueError(f"No valid app/ or tests/ files written from keys: {list(bundle.keys())}")
+        return written
+
+    async def _generate_files(
+        self,
+        *,
+        user_prompt: str,
+        run_id: str,
+        order_id: str,
+        stage: str,
+        specs_override: tuple[tuple[str, str], ...] | None = None,
+    ) -> tuple[dict[str, str], str, str]:
+        """Call builder stage candidates in plain fenced-code mode (zero JSON-escaping failures)."""
+        candidates = self.gateway.resolve_stage_specs("builder", override=specs_override)
+        last_err: Exception | None = None
+        for idx, (provider, model) in enumerate(candidates):
+            if idx > 0:
+                prev_p, prev_m = candidates[idx - 1]
+                self.store.append_routing_log(
+                    {
+                        "run_id": run_id,
+                        "order_id": order_id,
+                        "stage": stage,
+                        "reason": f"Builder fenced-codegen fallback after: {redact_string(str(last_err))[:180]}",
+                        "before": f"{prev_p}/{prev_m}",
+                        "after": f"{provider}/{model}",
+                        "measured_effect": "retrying_with_fresh_context",
+                    }
+                )
+            try:
+                resp = await self.gateway.chat_turn(
+                    provider=provider,
+                    model=model,
+                    system_prompt=_CODEGEN_TEXT_SYSTEM,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    tools=None,
+                    json_mode=False,
+                    max_tokens=8192,
+                    temperature=0.0,
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=stage,
+                    harness="builtin-coder",
+                )
+                files = _parse_fenced_files(resp.text)
+                if not files:
+                    raise ValueError(f"No === FILE: ... === blocks found in output ({len(resp.text)} chars)")
+                return files, resp.provider, resp.model
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Stage %s candidate %s/%s failed: %s", stage, provider, model, redact_string(str(exc)))
+                continue
+        raise RuntimeError(f"All builder candidates failed for {stage}: {last_err}")
+
     async def build_or_repair(
         self,
         *,
@@ -515,149 +784,125 @@ class BuiltinCoder:
         max_turns: int = 24,
         specs_override: tuple[tuple[str, str], ...] | None = None,
     ) -> BuildResult:
+        started_at = utc_now_iso()
+        t0 = time.monotonic()
         version = str(mold["version"])
         is_repair = verdicts is not None and repair_round > 0
         stage_name = f"repair_r{repair_round}_v{version}" if is_repair else f"build_v{version}"
         sandbox.stage = stage_name
 
-        candidates = self.gateway.resolve_stage_specs("builder", override=specs_override)
-        last_err: Exception | None = None
-
-        for cand_idx, (provider, model) in enumerate(candidates):
-            if cand_idx > 0:
-                prev_p, prev_m = candidates[cand_idx - 1]
-                self.store.append_routing_log(
-                    {
-                        "run_id": run_id,
-                        "order_id": order_id,
-                        "stage": stage_name,
-                        "reason": f"Builder stage-boundary fallback (fresh context) after {redact_string(str(last_err))[:180]}",
-                        "before": f"{prev_p}/{prev_m}",
-                        "after": f"{provider}/{model}",
-                        "measured_effect": "retrying_with_fresh_context",
-                    }
-                )
-            try:
-                result = await self._run_pinned_loop(
-                    provider=provider,
-                    model=model,
-                    sandbox=sandbox,
-                    mold=mold,
-                    run_id=run_id,
-                    order_id=order_id,
-                    issue_number=issue_number,
-                    stage_name=stage_name,
-                    verdicts=verdicts,
-                    repair_round=repair_round,
-                    max_turns=max_turns,
-                )
-                return result
-            except Exception as exc:
-                last_err = exc
-                logger.warning("Builder %s/%s failed in %s: %s", provider, model, stage_name, redact_string(str(exc)))
-                continue
-
-        raise RuntimeError(f"All builder model candidates failed for {stage_name}: {last_err}")
-
-    async def _run_pinned_loop(
-        self,
-        *,
-        provider: str,
-        model: str,
-        sandbox: BuilderToolSandbox,
-        mold: dict[str, Any],
-        run_id: str,
-        order_id: str,
-        issue_number: int,
-        stage_name: str,
-        verdicts: list[dict[str, Any]] | None,
-        repair_round: int,
-        max_turns: int,
-    ) -> BuildResult:
-        started_at = utc_now_iso()
-        t0 = time.monotonic()
-        version = str(mold["version"])
-        tools = sandbox.tool_schemas()
-
-        if verdicts is not None and repair_round > 0:
-            user_prompt = (
-                f"Repair round {repair_round} for product `{mold['product_id']}` v{version}.\n"
-                f"Independent examiner returned ONLY these failed verdicts (no test source available):\n"
-                f"{json.dumps(verdicts, indent=2, ensure_ascii=False)}\n\n"
-                f"Inspect `mold/v{version}.json` and your `app/` code, fix EVERY root cause cleanly without "
-                f"breaking other rules, add regression unit tests in `tests/test_product_unit.py`, run `run_product_tests` "
-                f"until 100% pass, and finish."
-            )
-        else:
-            user_prompt = (
-                f"Build product `{mold['product_id']}` version `{version}` (`{mold.get('client_name')}`).\n"
-                f"Start by reading `mold/v{version}.json` and the SDK files in `app/`. "
-                f"If updating from a previous version, inspect existing `app/policy_engine.py`, `app/extractor.py`, "
-                f"`app/handler.py` and update them cleanly for `mold/v{version}.json`.\n"
-                f"Implement complete deterministic logic + unit tests, run `run_product_tests` until 100% pass, then finish."
-            )
-
-        messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
-        tests_passed = False
-        final_text = ""
+        compact_mold = _compact_mold_for_coder(mold)
         turns_used = 0
+        last_provider = "unknown"
+        last_model = "unknown"
 
-        for turn in range(1, max_turns + 1):
-            turns_used = turn
-            resp = await self.gateway.chat_turn(
-                provider=provider,
-                model=model,
-                system_prompt=_BUILDER_SYSTEM_PROMPT,
-                messages=messages,
-                tools=tools,
-                json_mode=False,
-                max_tokens=8192,
-                temperature=0.0,
+        def _read_existing(rel: str, limit: int = 7500) -> str:
+            r = sandbox.read_file(rel, 1, 500)
+            if not r.get("ok"):
+                return ""
+            lines = [re.sub(r"^\d+:\s?", "", ln) for ln in str(r.get("content") or "").splitlines()]
+            return "\n".join(lines)[:limit]
+
+        if is_repair:
+            repair_prompt = (
+                f"Repair round {repair_round} for v{version}. Fix ALL failed examiner verdicts without breaking passing rules.\n"
+                f"Output ONLY the modified file(s) using `=== FILE: <path> ===` fenced python blocks.\n\n"
+                f"FAILED VERDICTS:\n{json.dumps(verdicts, indent=2, ensure_ascii=False)}\n\n"
+                f"MOLD RULES, TOOLS & PRACTICE SAMPLES:\n{json.dumps({'version': compact_mold['version'], 'rules': compact_mold['rules'], 'approval': compact_mold['approval'], 'reply_style': compact_mold['reply_style'], 'change_diff': compact_mold['change_diff'], 'world_tools': compact_mold['world_tools'], 'practice_samples': compact_mold.get('practice_samples')}, ensure_ascii=False)}\n\n"
+                f"CURRENT app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 4500)}\n```\n\n"
+                f"CURRENT app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 9000)}\n```\n\n"
+                f"CURRENT app/handler.py:\n```python\n{_read_existing('app/handler.py', 9000)}\n```\n"
+            )
+            bundle, last_provider, last_model = await self._generate_files(
+                user_prompt=repair_prompt,
                 run_id=run_id,
                 order_id=order_id,
-                stage=f"{stage_name}_t{turn}",
-                harness="builtin-coder",
+                stage=f"{stage_name}_patch",
+                specs_override=specs_override,
             )
-            messages.append(resp.raw_assistant_message)
-            final_text = resp.text
+            turns_used += 1
+            self._apply_file_bundle(sandbox, bundle)
+        else:
+            existing_pe = _read_existing("app/policy_engine.py", 9000)
+            existing_ex = _read_existing("app/extractor.py", 5000)
+            existing_hn = _read_existing("app/handler.py", 9000)
+            is_update = bool(existing_pe and existing_hn and "Not implemented yet" not in existing_hn)
 
-            if not resp.tool_calls:
-                # Verify unit tests actually pass before accepting completion
-                check = sandbox.run_product_tests("tests")
-                tests_passed = bool(check.get("ok"))
-                if tests_passed:
-                    break
-                if turn < max_turns:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "Unit tests are not passing yet! Fix the failures and run `run_product_tests`:\n"
-                                f"STDOUT:\n{check.get('stdout', '')[-3000:]}\n"
-                                f"STDERR:\n{check.get('stderr', '')[-1500:]}"
-                            ),
-                        }
-                    )
-                    continue
-                break
-
-            for tc in resp.tool_calls:
-                tool_res = sandbox.dispatch(tc.name, tc.arguments)
-                if tc.name == "run_product_tests" and tool_res.get("ok"):
-                    tests_passed = True
-                elif tc.name in ("write_file", "edit_file"):
-                    tests_passed = False
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "response": tool_res,
-                        "content": json.dumps(tool_res, ensure_ascii=False),
-                    }
+            # Step 1: Generate/update app/policy_engine.py & app/extractor.py
+            step1_prompt = (
+                f"{'Update' if is_update else 'Write complete deterministic'} `app/policy_engine.py` and `app/extractor.py` for v{version}.\n"
+                f"Implement EVERY SINGLE rule in mold['rules'] accurately.\n"
+                f"MOLD:\n{json.dumps(compact_mold, ensure_ascii=False)}\n"
+            )
+            if is_update:
+                step1_prompt += (
+                    f"\nEXISTING app/policy_engine.py:\n```python\n{existing_pe}\n```\n"
+                    f"\nEXISTING app/extractor.py:\n```python\n{existing_ex}\n```\n"
                 )
+            b1, last_provider, last_model = await self._generate_files(
+                user_prompt=step1_prompt,
+                run_id=run_id,
+                order_id=order_id,
+                stage=f"{stage_name}_core",
+                specs_override=specs_override,
+            )
+            turns_used += 1
+            self._apply_file_bundle(sandbox, b1)
 
-        if not tests_passed:
+            # Step 2: Generate/update app/handler.py & tests/test_product_unit.py
+            step2_mold = {
+                "product_id": compact_mold["product_id"],
+                "version": compact_mold["version"],
+                "approval": compact_mold["approval"],
+                "reply_style": compact_mold["reply_style"],
+                "side_effect_order": compact_mold["side_effect_order"],
+                "world_tools": compact_mold["world_tools"],
+                "practice_samples": compact_mold.get("practice_samples"),
+                "change_diff": compact_mold.get("change_diff"),
+            }
+            step2_prompt = (
+                f"Write complete `app/handler.py` (calling `app/policy_engine.py` & `app/extractor.py`, handling ALL non-schedule deliver kinds like `ticket.created` and `approval.decided` webhooks) "
+                f"and `tests/test_product_unit.py` (testing policy math + async `handle_deliver` & `handle_webhook`) for v{version}.\n\n"
+                f"MOLD SUMMARY:\n{json.dumps(step2_mold, ensure_ascii=False)}\n\n"
+                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 9000)}\n```\n\n"
+                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 5000)}\n```\n"
+            )
+            if is_update:
+                step2_prompt += f"\nEXISTING app/handler.py:\n```python\n{existing_hn}\n```\n"
+            b2, last_provider, last_model = await self._generate_files(
+                user_prompt=step2_prompt,
+                run_id=run_id,
+                order_id=order_id,
+                stage=f"{stage_name}_handler",
+                specs_override=specs_override,
+            )
+            turns_used += 1
+            self._apply_file_bundle(sandbox, b2)
+
+        # Step 3: Run sandboxed pytest (`python -I`) + up to 2 compact self-fix rounds if unit tests fail
+        check = sandbox.run_product_tests("tests")
+        tests_passed = bool(check.get("ok"))
+        for fix_idx in range(1, 3):
+            if tests_passed:
+                break
+            fix_prompt = (
+                f"Unit tests failed (fix attempt {fix_idx}). Return ONLY the fixed file(s) with `=== FILE: <path> ===` (do NOT weaken tests/test_sdk_smoke.py!).\n\n"
+                f"PYTEST STDOUT:\n{str(check.get('stdout') or '')[-2500:]}\n"
+                f"PYTEST STDERR:\n{str(check.get('stderr') or '')[-1000:]}\n\n"
+                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 3000)}\n```\n\n"
+                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 4500)}\n```\n\n"
+                f"app/handler.py:\n```python\n{_read_existing('app/handler.py', 4500)}\n```\n\n"
+                f"tests/test_product_unit.py:\n```python\n{_read_existing('tests/test_product_unit.py', 2500)}\n```\n"
+            )
+            bf, last_provider, last_model = await self._generate_files(
+                user_prompt=fix_prompt,
+                run_id=run_id,
+                order_id=order_id,
+                stage=f"{stage_name}_unitfix{fix_idx}",
+                specs_override=specs_override,
+            )
+            turns_used += 1
+            self._apply_file_bundle(sandbox, bf)
             check = sandbox.run_product_tests("tests")
             tests_passed = bool(check.get("ok"))
 
@@ -684,8 +929,8 @@ class BuiltinCoder:
             duration_ms=int((time.monotonic() - t0) * 1000),
             details={
                 "harness": "builtin-coder",
-                "provider": provider,
-                "model": model,
+                "provider": last_provider,
+                "model": last_model,
                 "turns": turns_used,
                 "tests_passed": tests_passed,
                 "commit_sha": commit_sha,
@@ -697,9 +942,9 @@ class BuiltinCoder:
         return BuildResult(
             ok=tests_passed,
             commit_sha=commit_sha,
-            provider=provider,
-            model=model,
+            provider=last_provider,
+            model=last_model,
             turns=turns_used,
             tests_passed=tests_passed,
-            summary=final_text[:500],
+            summary=f"built in {turns_used} calls ({last_provider}/{last_model}), tests_passed={tests_passed}",
         )

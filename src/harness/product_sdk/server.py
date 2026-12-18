@@ -7,7 +7,9 @@ import json
 import pathlib
 import sys
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.prompt_guard import strip_prompt_injection
 from app.state_client import ProductStateClient
@@ -30,6 +32,46 @@ class ProductContext:
     @staticmethod
     def strip_prompt_injection(raw_text: str) -> tuple[str, bool, str | None]:
         return strip_prompt_injection(raw_text)
+
+    def days_between(self, start_date_or_iso: str | None, end_iso: str | None, tz_name: str | None = None) -> int | None:
+        """Return integer calendar days from start_date_or_iso (day 0) to end_iso in Mold timezone.
+
+        Safely handles naive YYYY-MM-DD dates paired with UTC ISO timestamps (...Z) without TypeError.
+        """
+        if not start_date_or_iso or not end_iso:
+            return None
+        tz_key = str(tz_name or self.mold.get("timezone") or "UTC").strip() or "UTC"
+        try:
+            tz = ZoneInfo(tz_key)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            tz = timezone.utc
+
+        def _to_local_date(val: str) -> date | None:
+            s = str(val).strip()
+            if not s:
+                return None
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                try:
+                    return date.fromisoformat(s)
+                except ValueError:
+                    return None
+            try:
+                iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    return dt.date()
+                return dt.astimezone(tz).date()
+            except ValueError:
+                try:
+                    return date.fromisoformat(s[:10])
+                except ValueError:
+                    return None
+
+        d1 = _to_local_date(start_date_or_iso)
+        d2 = _to_local_date(end_iso)
+        if d1 is None or d2 is None:
+            return None
+        return (d2 - d1).days
 
 
 async def _read_http_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes] | None:

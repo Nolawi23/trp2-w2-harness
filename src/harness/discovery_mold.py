@@ -126,6 +126,10 @@ async def run_live_discovery(
     if discovered.resolve_factory_tool("view", aliases=("world_view", "world_brief")):
         try:
             view_raw = unwrap_world_response("view", await world_client.call_view())
+            store.append_conversation_log(
+                run_id,
+                {"order_id": order_id, "kind": "view", "view": redact_data(view_raw)},
+            )
         except Exception as exc:
             logger.warning("view call failed during discovery: %s", exc)
 
@@ -233,6 +237,15 @@ async def run_live_discovery(
             logger.warning("Discovery gap planner failed (continuing with Pass 1): %s", exc)
 
     wt_summary = discovered.summary_for_log()
+    store.append_conversation_log(
+        run_id,
+        {"order_id": order_id, "kind": "world_tools", "world_tools": wt_summary},
+    )
+    try:
+        wt_path = store.logs_dir / f"world-tools-{run_id}.json"
+        wt_path.write_text(json.dumps(wt_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError:
+        pass
     store.append_ledger_log(
         run_id=run_id,
         order_id=order_id,

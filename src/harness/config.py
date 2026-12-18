@@ -12,11 +12,11 @@ HARNESS_NAME = "trp2-w2-harness"
 HARNESS_VERSION = "0.1.0"
 REGISTERED_HARNESSES: tuple[str, ...] = ("deterministic-scaffolder", "builtin-coder")
 DEFAULT_MODELS: tuple[str, ...] = (
-    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
     "openai/gpt-oss-120b",
-    "qwen/qwen3.8-27b",
     "nvidia/nemotron-3-ultra-550b-a55b:free",
 )
 DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay"

@@ -36,6 +36,7 @@ from harness.discovery_mold import load_offline_discovery_bundle, render_mold_ma
 from harness.examiner_gate import CandidateAppProcess, ExaminerGate, MockWorldServer
 from harness.llm_gateway import LLMGateway
 from harness.practice_probe import run_practice_probe
+from harness.redaction import redact_string
 from harness.safe_fallback import build_safe_fallback_release
 from harness.storage import StateStore, utc_now_iso
 from harness.world_client import WorldMCPClient
@@ -148,7 +149,7 @@ async def run_rehearsal() -> dict[str, Any]:
         logs_dir=work_root / "logs",
         conversations_dir=work_root / "conversations",
     )
-    gateway = LLMGateway(store=store, timeout_s=55.0, max_retries=2)
+    gateway = LLMGateway(store=store, timeout_s=55.0, max_retries=4)
     store.append_routing_log(
         {
             "run_id": run_id,
@@ -345,16 +346,20 @@ async def run_rehearsal() -> dict[str, Any]:
                 f"Sending {len(failed_v)} verdicts-only to builder...",
                 flush=True,
             )
-            rep_res = await coder.build_or_repair(
-                sandbox=sandbox,
-                mold=mold_v1,
-                run_id=run_id,
-                order_id="halden-rehearsal-order-1",
-                issue_number=1,
-                verdicts=[v.to_builder_dict() for v in failed_v],
-                repair_round=r_round,
-                max_turns=16,
-            )
+            try:
+                rep_res = await coder.build_or_repair(
+                    sandbox=sandbox,
+                    mold=mold_v1,
+                    run_id=run_id,
+                    order_id="halden-rehearsal-order-1",
+                    issue_number=1,
+                    verdicts=[v.to_builder_dict() for v in failed_v],
+                    repair_round=r_round,
+                    max_turns=16,
+                )
+            except Exception as exc:
+                print(f"  Repair round {r_round} failed ({exc}); keeping sha={cur_sha_v1[:8]}", flush=True)
+                break
             cur_sha_v1 = rep_res.commit_sha
             gate_v1 = await examiner.evaluate_candidate(
                 product_root=product_root,
@@ -459,16 +464,20 @@ async def run_rehearsal() -> dict[str, Any]:
             if not failed_v:
                 break
             v2_repairs = r_round
-            rep_res = await coder.build_or_repair(
-                sandbox=sandbox,
-                mold=mold_v2,
-                run_id=run_id,
-                order_id="halden-rehearsal-change-1",
-                issue_number=2,
-                verdicts=[v.to_builder_dict() for v in failed_v],
-                repair_round=r_round,
-                max_turns=12,
-            )
+            try:
+                rep_res = await coder.build_or_repair(
+                    sandbox=sandbox,
+                    mold=mold_v2,
+                    run_id=run_id,
+                    order_id="halden-rehearsal-change-1",
+                    issue_number=2,
+                    verdicts=[v.to_builder_dict() for v in failed_v],
+                    repair_round=r_round,
+                    max_turns=12,
+                )
+            except Exception as exc:
+                print(f"  v2 Repair round {r_round} failed ({exc}); keeping sha={cur_sha_v2[:8]}", flush=True)
+                break
             cur_sha_v2 = rep_res.commit_sha
             gate_v2 = await examiner.evaluate_candidate(
                 product_root=product_root,
