@@ -358,11 +358,32 @@ class RelayWorker:
         else:
             args["output"] = sanitize_relay_output({} if output is None else output)
 
-        reply_result = await self.relay_client.call_tool(
-            "endpoint_reply",
-            args,
-            retry_on_404=True,
-        )
+        reply_result: Any = None
+        for attempt, delay in enumerate((0.5, 1.0, 2.0, 4.0, 0.0), start=1):
+            try:
+                reply_result = await self.relay_client.call_tool(
+                    "endpoint_reply",
+                    args,
+                    retry_on_404=True,
+                )
+                break
+            except (MCPError, httpx.HTTPError, asyncio.TimeoutError) as exc:
+                msg = str(exc)
+                transient = isinstance(exc, (httpx.HTTPError, asyncio.TimeoutError)) or any(
+                    code in msg for code in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 429")
+                )
+                if transient and delay > 0:
+                    logger.warning(
+                        "endpoint_reply transient error for message_id=%s (attempt %d, retry in %.1fs): %s",
+                        message_id,
+                        attempt,
+                        delay,
+                        redact_string(msg)[:200],
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
         self.store.append_relay_envelope_log(
             {
                 "direction": "outbound_reply",
