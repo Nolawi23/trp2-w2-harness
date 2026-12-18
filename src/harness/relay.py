@@ -457,7 +457,25 @@ class RelayWorker:
 
     async def run_forever(self) -> None:
         """Run up to poll_concurrency (max 4) concurrent Relay poll loops until stopped."""
-        await self.discover_relay_tools()
+        init_backoff = 1.0
+        while not self._stop_event.is_set():
+            try:
+                await self.discover_relay_tools()
+                break
+            except (MCPError, httpx.HTTPError, asyncio.TimeoutError) as exc:
+                logger.warning(
+                    "Relay initial connect transient error (retry in %.1fs): %s",
+                    init_backoff,
+                    redact_string(str(exc))[:200],
+                )
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=init_backoff)
+                except asyncio.TimeoutError:
+                    pass
+                init_backoff = min(init_backoff * 2.0, 10.0)
+        if self._stop_event.is_set():
+            await self.aclose()
+            return
         workers = [
             asyncio.create_task(self._poll_worker(idx))
             for idx in range(self.config.poll_concurrency)
