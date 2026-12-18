@@ -15,7 +15,7 @@ from harness.redaction import redact_string
 logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-DEFAULT_MCP_TIMEOUT = httpx.Timeout(connect=10.0, read=40.0, write=10.0, pool=10.0)
+DEFAULT_MCP_TIMEOUT = httpx.Timeout(connect=20.0, read=45.0, write=15.0, pool=15.0)
 
 
 class MCPError(RuntimeError):
@@ -232,11 +232,44 @@ class MCPHttpClient:
         *,
         expect_response: bool = True,
     ) -> dict[str, Any]:
-        response = await self._client.post(
-            self.url,
-            json=payload,
-            headers=self._headers(),
-        )
+        tool_name = str((payload.get("params") or {}).get("name") or "")
+        # Long-poll endpoint_inbox_next is retried by RelayWorker._poll_worker itself;
+        # all other RPCs (initialize, tools/list, world calls, endpoint_reply) retry transient 5xx/network hiccups.
+        delays: tuple[float, ...] = (0.0,) if tool_name == "endpoint_inbox_next" else (0.5, 1.5, 3.0, 6.0, 0.0)
+        response: httpx.Response | None = None
+        for attempt, delay in enumerate(delays, start=1):
+            try:
+                response = await self._client.post(
+                    self.url,
+                    json=payload,
+                    headers=self._headers(),
+                )
+            except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+                if delay > 0:
+                    logger.warning(
+                        "MCP transient transport error (%s) on %s/%s (attempt %d, retry in %.1fs)",
+                        type(exc).__name__,
+                        payload.get("method"),
+                        tool_name or "-",
+                        attempt,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+            if response.status_code in (502, 503, 504) and delay > 0:
+                logger.warning(
+                    "MCP transient HTTP %d on %s/%s (attempt %d, retry in %.1fs)",
+                    response.status_code,
+                    payload.get("method"),
+                    tool_name or "-",
+                    attempt,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            break
+        assert response is not None
         self._capture_session_id(response)
 
         if not expect_response and response.status_code in (200, 202, 204):

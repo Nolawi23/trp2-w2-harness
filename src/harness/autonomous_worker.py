@@ -480,7 +480,7 @@ class AutonomousOrderWorker:
                 },
             )
         except Exception as exc:
-            err = redact_string(str(exc))
+            err = redact_string(f"{type(exc).__name__}: {exc}")
             logger.exception("Autonomous order %s failed: %s", order_id, err)
             self.store.append_ledger_log(
                 run_id=run_id,
