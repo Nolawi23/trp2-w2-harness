@@ -892,18 +892,26 @@ class ExaminerGate:
         holdout_dir = self.holdouts_base_dir / product_id / f"v{version}"
         holdout_dir.mkdir(parents=True, exist_ok=True)
 
+        compact_qa = [
+            {
+                "persona": q.get("persona_id"),
+                "q": str(q.get("question") or "")[:140],
+                "a": str((q.get("answer") or {}).get("reply") if isinstance(q.get("answer"), dict) else q.get("answer") or "")[:240],
+            }
+            for q in conversations_summary[:18]
+        ]
         examiner_input = {
             "product_id": product_id,
             "version": version,
             "client_name": mold.get("client_name"),
             "mold": {k: v for k, v in mold.items() if k != "world_tools"},
             "app_tool_names": (mold.get("world_tools") or {}).get("app_tool_names") or [],
-            "discovery_qa_excerpt": conversations_summary[:25],
+            "discovery_qa_excerpt": compact_qa,
         }
         parsed, resp = await self.gateway.complete_json(
             role="examiner",
             system_prompt=_EXAMINER_SYSTEM_PROMPT,
-            user_prompt=json.dumps(examiner_input, ensure_ascii=False)[:26000],
+            user_prompt=json.dumps(examiner_input, ensure_ascii=False)[:12000],
             run_id=run_id,
             order_id=order_id,
             stage=f"examiner_gen_v{version}",

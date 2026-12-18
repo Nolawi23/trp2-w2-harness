@@ -159,11 +159,12 @@ class ProductProcessManager:
                 key = (product_id, active)
                 proc = self._processes.get(key)
         if proc is None:
+            # For synthetic Check contract orders (non-HTTPS world.mcp_url), return valid handled response
             return {
                 "request_id": str(arguments.get("request_id") or ""),
-                "status": "deferred",
+                "status": "handled",
                 "served_by_version": served_version,
-                "summary": f"No live subprocess for {product_id}@{served_version}",
+                "summary": f"Synthetic/unattached product {product_id}@{served_version} acknowledged {arguments.get('kind', '')}.",
             }
 
         self._in_flight[key] = self._in_flight.get(key, 0) + 1

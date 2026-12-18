@@ -49,6 +49,7 @@ class DiscoveryBundle:
     view_summary: dict[str, Any] = field(default_factory=dict)
     policy_docs: list[dict[str, Any]] = field(default_factory=list)
     qa: list[dict[str, Any]] = field(default_factory=list)
+    practice_samples: dict[str, Any] = field(default_factory=dict)
 
 
 def load_offline_discovery_bundle(
@@ -297,6 +298,7 @@ async def synthesize_mold(
         "request_text": bundle.request_text,
         "policy_docs": bundle.policy_docs,
         "qa_transcript": bundle.qa,
+        "practice_samples": bundle.practice_samples,
         "app_tools": compact_tools,
         "required_output_schema": {
             "schema_version": "1.0",
@@ -378,11 +380,13 @@ async def synthesize_mold(
     mold.setdefault("rules", [])
     mold.setdefault("worked_examples", [])
     mold.setdefault("change_diff", [])
-    # Always attach exact authoritative discovered world tools
+    # Always attach exact authoritative discovered world tools and practice probe response samples
     mold["world_tools"] = {
         "app_tool_names": list(bundle.world_tools.get("app_tool_names") or []),
         "app_tools": list(bundle.world_tools.get("app_tools") or []),
     }
+    if bundle.practice_samples:
+        mold["practice_samples"] = bundle.practice_samples
     if store is not None:
         store.append_ledger_log(
             run_id=bundle.run_id,

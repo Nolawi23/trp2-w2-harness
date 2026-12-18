@@ -35,7 +35,11 @@ from harness.builder_sandbox import BuilderToolSandbox, BuiltinCoder, Determinis
 from harness.discovery_mold import load_offline_discovery_bundle, render_mold_markdown, synthesize_mold
 from harness.examiner_gate import CandidateAppProcess, ExaminerGate, MockWorldServer
 from harness.llm_gateway import LLMGateway
+from harness.practice_probe import run_practice_probe
+from harness.safe_fallback import build_safe_fallback_release
 from harness.storage import StateStore, utc_now_iso
+from harness.world_client import WorldMCPClient
+from fake_halden_world import FakeHaldenWorld  # type: ignore[import-not-found]
 
 # Load verbatim 40-ticket offline world fixtures ONLY in the harness scorer (never exposed to builder!)
 from test_run1_replay import (  # type: ignore[import-not-found]
@@ -148,16 +152,16 @@ async def run_rehearsal() -> dict[str, Any]:
     store.append_routing_log(
         {
             "run_id": run_id,
-            "stage": "rehearsal_routing_policy",
+            "stage": "rehearsal_3_routing_policy",
             "reason": (
-                "Measured rehearsal #1: gemini-3-flash-preview hit free daily quota (HTTP 429); "
-                "gemini-3.1-flash-lite synthesized Mold in 2.6s and built 17-turn v1 app in 36.2s; "
-                "openrouter/z-ai/glm-5.3:free took 278s burning 16k uncapped reasoning tokens. "
-                "Promoted gemini-3.1-flash-lite for Builder/Planner and added 65s wall-clock cap + reasoning.effort=low on OpenRouter Examiner."
+                "18 Dec smoke-test dropped upstream-429 OpenRouter gemma-4-26b & glm-5.3 and empty nemotron-3.5-lightning; "
+                "added Groq provider support; kept live HTTP 200 Gemini 3-flash-preview / 3.5-flash-lite / 3.1-flash-lite "
+                "and OpenRouter nvidia/nemotron-3-ultra-550b-a55b:free (1208ms with reasoning.effort=minimal). "
+                "Added Practice Probe stage (read-only on practice copy via factory_token) to supply real wire response shapes."
             ),
-            "before": "builder=gemini-3-flash-preview, examiner=openrouter/nemotron->glm-5.3 (no wall timeout)",
-            "after": "builder=gemini-3.1-flash-lite, examiner=openrouter/gemma-4-26b->glm-5.3(effort=low)->gemini-3.5-flash-lite (65s wall cap)",
-            "measured_effect": "measured_in_rehearsal_ledger",
+            "before": "builder=gemini-3.5-flash-lite without practice_samples; examiner=openrouter/gemma+glm(429)",
+            "after": "builder=gemini-3-flash-preview->groq->gemini-3.5-flash-lite with practice_samples; examiner=groq->openrouter/nemotron-550b(effort=minimal)->gemini-3.5-flash-lite",
+            "measured_effect": "measured_in_rehearsal_3_report",
         }
     )
     scaffolder = DeterministicScaffolder(store=store)
@@ -185,9 +189,9 @@ async def run_rehearsal() -> dict[str, Any]:
 
     try:
         # ------------------------------------------------------------------
-        # PHASE 1: v1.0.0 Discovery (offline Run 3 logs) -> Mold -> Build -> Gate
+        # PHASE 1: v1.0.0 Discovery + Practice Probe -> Mold -> Build -> Gate
         # ------------------------------------------------------------------
-        print("[1/6] Loading offline Run 3 discovery bundle & synthesizing Mold v1.0.0...", flush=True)
+        print("[1/6] Loading offline Run 3 discovery bundle, running Practice Probe & synthesizing Mold v1.0.0...", flush=True)
         bundle = load_offline_discovery_bundle(
             run_id=run_id,
             order_id="halden-rehearsal-order-1",
@@ -196,6 +200,66 @@ async def run_rehearsal() -> dict[str, Any]:
             virtual_now="2026-12-13T23:00:00Z",
             conversations_jsonl=CONVERSATIONS_PATH,
             world_tools_json=WORLD_TOOLS_PATH,
+        )
+        # Practice Probe against a 2-sample practice copy (brief worked examples ONLY, NEVER the 40 live tickets!)
+        practice_world = FakeHaldenWorld(wrap_inner_result=True)
+        practice_world.practice_tickets["PR-E1"] = {
+            "ticket_id": "PR-E1",
+            "text": "Hi, the rain jacket from PR-O1 is too big, tags still on. Refund please.",
+            "ticket": {"customer": "pc-e1", "email": "sample@example.com", "order_id": "PR-O1", "status": "open"},
+            "merged_into": "",
+        }
+        practice_world.practice_orders["PR-O1"] = {
+            "order_id": "PR-O1",
+            "customer": "pc-e1",
+            "email": "sample@example.com",
+            "delivered_on": "2026-12-01",
+            "gift": False,
+            "dispute_open": False,
+            "lines": {
+                "L1": {
+                    "line_id": "L1",
+                    "name": "Cook kit",
+                    "paid": 12000,
+                    "list_price": 14000,
+                    "remaining": 12000,
+                    "refunded": 0,
+                    "final_sale": False,
+                    "parts": [
+                        {"part_id": "pot", "name": "Pot", "list_price": 8000},
+                        {"part_id": "pan", "name": "Pan", "list_price": 6000},
+                    ],
+                },
+                "SHIP": {
+                    "line_id": "SHIP",
+                    "name": "Shipping",
+                    "paid": 695,
+                    "list_price": 695,
+                    "remaining": 695,
+                    "refunded": 0,
+                    "final_sale": False,
+                    "parts": [],
+                },
+            },
+        }
+        async with WorldMCPClient(
+            mcp_url="https://simhours.10academy.org/api/mcp",
+            factory_token=practice_world.factory_token,
+            app_token=practice_world.app_token,
+            transport=practice_world.transport(),
+        ) as pwc:
+            p_disc = await pwc.discover_tools()
+            bundle.practice_samples = await run_practice_probe(
+                world_client=pwc,
+                discovered=p_disc,
+                view_summary={"inbox": [{"ticket_id": "PR-E1", "order_id": "PR-O1"}]},
+                store=store,
+                run_id=run_id,
+                order_id="halden-rehearsal-order-1",
+            )
+        print(
+            f"  Practice Probe OK: {sorted(k for k, v in bundle.practice_samples.get('samples', {}).items() if v.get('ok'))}",
+            flush=True,
         )
         mold_v1 = await synthesize_mold(
             bundle=bundle,
@@ -646,7 +710,7 @@ async def run_rehearsal() -> dict[str, Any]:
         }
         report["total_duration_s"] = round(time.monotonic() - t_total, 1)
 
-        out_path = REPO_ROOT / "logs" / "halden-rehearsal-report.json"
+        out_path = REPO_ROOT / "logs" / "halden-rehearsal-3-report.json"
         out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         print("\n[6/6] === OFFLINE HALDEN REHEARSAL COMPLETE ===", flush=True)

@@ -20,29 +20,31 @@ from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Live-verified free-tier models (updated 17 Dec 2026 after Rehearsal #1 quota/latency observations):
-# - gemini-3-flash-preview & gemini-3.1-flash-lite hit Google AI Studio free daily/RPM quota (HTTP 429)
-# - gemini-3.5-flash-lite ran 22+ turns & 3 repair rounds with ZERO 429s
-# - openrouter/nvidia/nemotron-3-ultra-550b-a55b:free with reasoning.effort=minimal provides cross-provider Examiner
+# Live-verified models (smoke-tested 18 Dec 14:17 EAT):
+# - Dropped openrouter/google/gemma-4-26b-a4b-it:free (429), openrouter/z-ai/glm-5.3:free (429),
+#   openrouter/nvidia/nemotron-3.5-lightning:free (empty), gemini-2.5-* (404), llama-3.3-70b (absent on Groq).
+# - Active Groq (100 RPD, 8k TPM): openai/gpt-oss-120b (371ms), qwen/qwen3.8-27b (654ms) -> ideal for single-shot Examiner/Planner!
+# - Active Gemini (high TPM): gemini-3-flash-preview (1.3s), gemini-3.5-flash-lite (0.5s), gemini-3.1-flash-lite (1.0s) -> ideal for multi-turn Builder!
+# - Active OpenRouter ($0): nvidia/nemotron-3-ultra-550b-a55b:free (1.2s with reasoning.effort=minimal).
 DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
+    ("gemini", "gemini-3-flash-preview"),
     ("gemini", "gemini-3.5-flash-lite"),
     ("gemini", "gemini-3.1-flash-lite"),
-    ("gemini", "gemini-3-flash-preview"),
-    ("openrouter", "z-ai/glm-5.3:free"),
+    ("groq", "openai/gpt-oss-120b"),
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
+    ("groq", "openai/gpt-oss-120b"),
+    ("groq", "qwen/qwen3.8-27b"),
     ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
-    ("openrouter", "google/gemma-4-26b-a4b-it:free"),
-    ("openrouter", "z-ai/glm-5.3:free"),
     ("gemini", "gemini-3.5-flash-lite"),
 )
 
 DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
-    ("gemini", "gemini-3.5-flash-lite"),
-    ("gemini", "gemini-3.1-flash-lite"),
-    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     ("gemini", "gemini-3-flash-preview"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-3.5-flash-lite"),
+    ("groq", "qwen/qwen3.8-27b"),
 )
 
 DEFAULT_KEYS_PATH = pathlib.Path.home() / ".config" / "trp2" / "keys.env"
@@ -169,6 +171,7 @@ class LLMGateway:
         self._last_call_ts: dict[str, float] = {}
         self._min_interval_s: dict[str, float] = {
             "gemini": 0.4,
+            "groq": 0.5,
             "openrouter": 1.2,
             "openai": 0.2,
         }
@@ -191,6 +194,8 @@ class LLMGateway:
     def has_provider(self, provider: str) -> bool:
         if provider == "gemini":
             return bool(self._env.get("GEMINI_API_KEY") or self._env.get("GOOGLE_API_KEY"))
+        if provider == "groq":
+            return bool(self._env.get("GROQ_API_KEY"))
         if provider == "openrouter":
             return bool(self._env.get("OPENROUTER_API_KEY"))
         if provider == "openai":
@@ -340,7 +345,7 @@ class LLMGateway:
                         max_tokens=max_tokens,
                         temperature=temperature,
                     )
-                elif provider in ("openrouter", "openai"):
+                elif provider in ("groq", "openrouter", "openai"):
                     coro = self._call_openai_compat(
                         provider=provider,
                         model=model,
@@ -553,7 +558,10 @@ class LLMGateway:
         max_tokens: int,
         temperature: float,
     ) -> LLMResponse:
-        if provider == "openrouter":
+        if provider == "groq":
+            base_url = "https://api.groq.com/openai/v1"
+            api_key = (self._env.get("GROQ_API_KEY") or "").strip()
+        elif provider == "openrouter":
             base_url = "https://openrouter.ai/api/v1"
             api_key = (self._env.get("OPENROUTER_API_KEY") or "").strip()
         else:
@@ -599,15 +607,18 @@ class LLMGateway:
                     }
                 )
 
+        max_tok = min(max_tokens, 4096) if provider == "groq" else min(max_tokens, 8192)
         body: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
-            "max_tokens": min(max_tokens, 8192),
+            "max_tokens": max_tok,
             "messages": oa_msgs,
         }
         if provider == "openrouter":
             # Prevent reasoning models from burning all tokens in multi-minute hidden monologues
             body["reasoning"] = {"effort": "minimal", "exclude": True}
+        elif provider == "groq" and "gpt-oss" in model:
+            body["reasoning_effort"] = "low"
         if json_mode and not tools:
             body["response_format"] = {"type": "json_object"}
         if tools:
