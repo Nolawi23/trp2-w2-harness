@@ -1,0 +1,4 @@
+38cd93f428f154c213e8addd09b070d8a4d06aa7|trp2-delivery-bot <trp2-delivery-bot@users.noreply.github.com>|2026-12-19T10:10:32+03:00|fallback(v2.0.0): safe zero-money escalation after gate failure Refs #2 (run:01a28d21-7450-70d7-9332-7a4de1086907)
+0eeb8dbeeb9fa89db5decc631d4171597583b0f8|trp2-delivery-bot <trp2-delivery-bot@users.noreply.github.com>|2026-12-19T10:10:32+03:00|scaffold(v2.0.0): write mold and pristine SDK Refs #2 (run:01a28d21-7450-70d7-9332-7a4de1086907)
+5cb6374d872e2df6369ab6e434b73fa1f64cfa54|trp2-delivery-bot <trp2-delivery-bot@users.noreply.github.com>|2026-12-19T10:09:04+03:00|fallback(v1.0.0): safe zero-money escalation after gate failure Refs #1 (run:01a28d21-7450-70d7-9332-7a4de1086907)
+55fbf5b40116b6b1608849808cf1f617ddf76548|trp2-delivery-bot <trp2-delivery-bot@users.noreply.github.com>|2026-12-19T10:09:04+03:00|scaffold(v1.0.0): write mold and pristine SDK Refs #1 (run:01a28d21-7450-70d7-9332-7a4de1086907)

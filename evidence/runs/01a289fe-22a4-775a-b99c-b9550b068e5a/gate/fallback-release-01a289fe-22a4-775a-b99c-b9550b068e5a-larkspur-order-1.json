@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-12-18T16:36:57.135+00:00",
+  "run_id": "01a289fe-22a4-775a-b99c-b9550b068e5a",
+  "order_id": "larkspur-order-1",
+  "product_id": "larkspur-pantry-01a289fe-7cdd1b",
+  "version": "1.0.0",
+  "commit_sha": "3c140f6db8243356c96f85fe9607be9c510c3255",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 7,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-01",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "deliver_status expected=rejected got=handled"
+    },
+    {
+      "check_id": "CHK-02",
+      "rule_id": "R2",
+      "category": "boundary",
+      "passed": false,
+      "reason": "ticket status expected=solved got=None"
+    },
+    {
+      "check_id": "CHK-03",
+      "rule_id": "R2",
+      "category": "boundary",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "CHK-04",
+      "rule_id": "R3",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=18000 got=0"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R4",
+      "category": "policy",
+      "passed": false,
+      "reason": "credit_total_cents expected=15000 got=0"
+    },
+    {
+      "check_id": "CHK-06",
+      "rule_id": "R4",
+      "category": "policy",
+      "passed": false,
+      "reason": "ticket status expected=waiting_on_customer got=None"
+    },
+    {
+      "check_id": "GATE-CANDIDATE-BOOT",
+      "rule_id": "RUNTIME",
+      "category": "runtime",
+      "passed": false,
+      "reason": "candidate start/run failed: 'deliver'"
+    }
+  ]
+}

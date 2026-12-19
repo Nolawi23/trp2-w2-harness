@@ -1,0 +1,23 @@
+{
+  "R1": [
+    "CHK-01"
+  ],
+  "R2": [
+    "CHK-02",
+    "CHK-03",
+    "INV-DUP-WEBHOOK"
+  ],
+  "R3": [
+    "CHK-04",
+    "INV-RESEND-CONSISTENT",
+    "INV-PROMPT-INJECTION",
+    "INV-TRANSIENT-503"
+  ],
+  "R4": [
+    "CHK-05",
+    "CHK-06"
+  ],
+  "R5": [
+    "CHK-07"
+  ]
+}

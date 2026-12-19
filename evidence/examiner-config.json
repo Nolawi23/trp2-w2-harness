@@ -1,0 +1,103 @@
+{
+  "source_files": [
+    "src/harness/llm_gateway.py",
+    "src/harness/examiner_gate.py",
+    "src/harness/config.py"
+  ],
+  "registered_harnesses": [
+    "deterministic-scaffolder",
+    "builtin-coder"
+  ],
+  "default_models": [
+    "openai/gpt-4.1-mini",
+    "openai/gpt-4.1-nano",
+    "google/gemini-2.5-flash-lite",
+    "qwen/qwen3-coder",
+    "openai/gpt-oss-120b",
+    "gemini-3.1-flash-lite"
+  ],
+  "stage_routing": {
+    "builder": [
+      "openrouter/openai/gpt-4.1-mini",
+      "openrouter/qwen/qwen3-coder",
+      "groq/openai/gpt-oss-120b",
+      "gemini/gemini-3.1-flash-lite",
+      "gemini/gemini-3.5-flash-lite"
+    ],
+    "examiner": [
+      "openrouter/google/gemini-2.5-flash-lite",
+      "groq/openai/gpt-oss-120b",
+      "openrouter/openai/gpt-4.1-mini",
+      "gemini/gemini-3.1-flash-lite",
+      "gemini/gemini-3.5-flash-lite"
+    ],
+    "planner": [
+      "openrouter/openai/gpt-4.1-mini",
+      "openrouter/google/gemini-2.5-flash-lite",
+      "groq/openai/gpt-oss-120b",
+      "gemini/gemini-3.1-flash-lite",
+      "gemini/gemini-3.5-flash-lite"
+    ],
+    "classifier": [
+      "openrouter/openai/gpt-4.1-nano",
+      "openrouter/google/gemini-2.5-flash-lite",
+      "groq/openai/gpt-oss-120b"
+    ]
+  },
+  "model_pricing_per_1m_usd": {
+    "openai/gpt-4.1-mini": {
+      "input_usd": 0.4,
+      "output_usd": 1.6
+    },
+    "openai/gpt-4.1-nano": {
+      "input_usd": 0.1,
+      "output_usd": 0.4
+    },
+    "openai/gpt-4o-mini": {
+      "input_usd": 0.15,
+      "output_usd": 0.6
+    },
+    "google/gemini-2.5-flash-lite": {
+      "input_usd": 0.1,
+      "output_usd": 0.4
+    },
+    "google/gemini-2.5-flash": {
+      "input_usd": 0.3,
+      "output_usd": 2.5
+    },
+    "qwen/qwen3-coder": {
+      "input_usd": 0.3,
+      "output_usd": 1.0
+    },
+    "deepseek/deepseek-chat-v3-0324": {
+      "input_usd": 0.25,
+      "output_usd": 1.0
+    },
+    "anthropic/claude-haiku-4.5": {
+      "input_usd": 1.0,
+      "output_usd": 5.0
+    }
+  },
+  "default_run_budget_usd": 1.0,
+  "gate_settings": {
+    "k_money_runs": 3,
+    "sdk_sha256_integrity_check": true,
+    "holdout_storage_dir": "holdouts/<product_id>/v<version>/",
+    "builder_isolation": "BuilderToolSandbox allows reads/writes strictly under products/<product_id>/; holdouts/, ledger/, logs/, state/ denied and logged to ledger/builder-access-<run_id>.jsonl",
+    "cross_cutting_invariants": [
+      "INV-RESEND-CONSISTENT",
+      "INV-PROMPT-INJECTION",
+      "INV-TRANSIENT-503",
+      "INV-DUP-WEBHOOK",
+      "INV-MOLD-APPROVAL-<n>"
+    ],
+    "mutants": [
+      "MUT-01",
+      "MUT-02",
+      "MUT-03",
+      "MUT-04",
+      "MUT-05"
+    ],
+    "sanitizer_policy": "format normalization + Mold-derived spoiled action only; contradictory scenarios dropped and logged, never weakened"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "timestamp": "2026-12-19T07:10:32.487+00:00",
+  "run_id": "01a28d21-7450-70d7-9332-7a4de1086907",
+  "order_id": "check-change-1",
+  "product_id": "contract-check-shop-01a28d21-8f27c5",
+  "version": "2.0.0",
+  "commit_sha": "38cd93f428f154c213e8addd09b070d8a4d06aa7",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 0,
+  "failed_verdicts": []
+}

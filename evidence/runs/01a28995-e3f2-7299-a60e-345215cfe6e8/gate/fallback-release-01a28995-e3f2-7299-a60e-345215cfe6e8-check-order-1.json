@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-12-18T14:44:44.318+00:00",
+  "run_id": "01a28995-e3f2-7299-a60e-345215cfe6e8",
+  "order_id": "check-order-1",
+  "product_id": "contract-check-shop-01a28995-182e60",
+  "version": "1.0.0",
+  "commit_sha": "0eb0addd7bec902f2ff5fcd10789678e7bd8ec77",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 7,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-01",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=12000 got=0"
+    },
+    {
+      "check_id": "CHK-02",
+      "rule_id": "R5",
+      "category": "boundary",
+      "passed": false,
+      "reason": "refund_total_cents expected=18000 got=0"
+    },
+    {
+      "check_id": "CHK-03",
+      "rule_id": "R4",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=5000 got=0"
+    },
+    {
+      "check_id": "CHK-04",
+      "rule_id": "R2",
+      "category": "approval",
+      "passed": false,
+      "reason": "refund_total_cents expected=18000 got=0"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R6",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=3000 got=0"
+    },
+    {
+      "check_id": "CHK-06",
+      "rule_id": "R1",
+      "category": "boundary",
+      "passed": false,
+      "reason": "refund_total_cents expected=18000 got=0"
+    },
+    {
+      "check_id": "GATE-CANDIDATE-BOOT",
+      "rule_id": "RUNTIME",
+      "category": "runtime",
+      "passed": false,
+      "reason": "candidate start/run failed: 'deliver'"
+    }
+  ]
+}

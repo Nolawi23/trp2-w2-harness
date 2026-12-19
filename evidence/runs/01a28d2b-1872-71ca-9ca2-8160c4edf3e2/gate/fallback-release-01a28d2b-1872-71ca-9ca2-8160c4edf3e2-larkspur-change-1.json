@@ -1,0 +1,12 @@
+{
+  "timestamp": "2026-12-19T07:45:16.649+00:00",
+  "run_id": "01a28d2b-1872-71ca-9ca2-8160c4edf3e2",
+  "order_id": "larkspur-change-1",
+  "product_id": "larkspur-pantry-01a28d2b-a00b09",
+  "version": "2.0.0",
+  "commit_sha": "d58f765808e1ac8d0a29405bf8db32e59452bbda",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 0,
+  "failed_verdicts": []
+}

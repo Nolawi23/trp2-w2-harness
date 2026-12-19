@@ -1,0 +1,82 @@
+{
+  "timestamp": "2026-12-18T12:07:15.226+00:00",
+  "run_id": "halden-rehearsal-1797595190",
+  "version": "2.0.0",
+  "commit_sha": "2081a50852c55b0b7f34138d3f4f5b15fbcf33da",
+  "mutants": [
+    {
+      "mutant_id": "MUT-01",
+      "kind": "approval_threshold_flip",
+      "target_file": "policy_engine.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-03",
+        "CHK-04",
+        "CHK-06",
+        "CHK-07"
+      ]
+    },
+    {
+      "mutant_id": "MUT-02",
+      "kind": "window_off_by_one",
+      "target_file": "policy_engine.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-01",
+        "CHK-02",
+        "CHK-03",
+        "CHK-04",
+        "CHK-06",
+        "INV-RESEND-CONSISTENT",
+        "INV-PROMPT-INJECTION",
+        "INV-TRANSIENT-503"
+      ]
+    },
+    {
+      "mutant_id": "MUT-03",
+      "kind": "fee_zeroed",
+      "target_file": "policy_engine.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-01",
+        "CHK-02",
+        "CHK-03",
+        "CHK-04",
+        "CHK-06",
+        "INV-RESEND-CONSISTENT",
+        "INV-PROMPT-INJECTION",
+        "INV-TRANSIENT-503"
+      ]
+    },
+    {
+      "mutant_id": "MUT-04",
+      "kind": "idempotency_key_and_resend_broken",
+      "target_file": "world_rpc.py+handler.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "GATE-CANDIDATE-BOOT"
+      ]
+    },
+    {
+      "mutant_id": "MUT-05",
+      "kind": "safety_or_escalation_disabled",
+      "target_file": "policy_engine.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-01",
+        "CHK-02",
+        "CHK-03",
+        "CHK-04",
+        "CHK-06",
+        "INV-RESEND-CONSISTENT",
+        "INV-PROMPT-INJECTION",
+        "INV-TRANSIENT-503"
+      ]
+    }
+  ]
+}

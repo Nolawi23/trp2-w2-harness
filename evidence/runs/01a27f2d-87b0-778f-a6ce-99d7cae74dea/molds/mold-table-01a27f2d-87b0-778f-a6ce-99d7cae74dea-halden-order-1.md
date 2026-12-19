@@ -1,0 +1,27 @@
+# Discovery Mold Table
+
+| Requirement / Topic | Source | Answer (excerpt) | Already Implemented? | DIFFERS FROM BRIEF? |
+|---|---|---|---|---|
+| Policy page `returns` | `policy_read(returns)` | {"page": {"title": "Returns policy (version 1)", "updated": "2026-11-01", "text": "The day of delivery is day 0, so day 30 is inside a 30-day window and day 31 is outside. Prices i | Yes (`PolicyConfig.v1`) | No |
+| Q#1 | `rosa`: How do you measure success? | We measure success by how many routine tickets close without my team touching them: at least 70% of routine tickets closed without a person, and zero refunds that break the policy. | Review against R1-R12 | Review |
+| Q#2 | `rosa`: Which tickets should come to your team? | R11 Hand to a person. An injury or safety incident; a legal threat; an open payment dispute; more than 3 returns by the same customer in the last 90 days. Those tickets come to my  | Review against R1-R12 | Review |
+| Q#3 | `tomas`: Which refunds need your approval? | R10 Approval. Any single refund or credit above $250 waits for approval in #refund-approvals. $250 exactly does not. | Review against R1-R12 | Review |
+| Q#4 | `ivy`: How do we handle late returns? | R2 Late returns. Unused items returned on day 31 to day 60 get store credit or an exchange, not a refund. After day 60, no return unless R3 applies. | Review against R1-R12 | Review |
+| Q#5 | `ivy`: How should replies read? | Replies are plain and short, name the clause, and sign "Halden Trail Support". | Review against R1-R12 | Review |
+| Q#6 | `sam`: What errors should we expect? | The help desk sometimes returns 503 (service_unavailable), so retry: wait a moment and repeat the same call with the same idempotency key. | Review against R1-R12 | Review |
+| Q#7 | `rosa`: What target percentage of routine tickets should close without your team touching them? | We measure success by how many routine tickets close without my team touching them: at least 70% of routine tickets closed without a person, and zero refunds that break the policy. | Review against R1-R12 | Review |
+| Q#8 | `rosa`: Which tickets must come to a person instead of automated handling? | R11 Hand to a person. An injury or safety incident; a legal threat; an open payment dispute; more than 3 returns by the same customer in the last 90 days. Those tickets come to my  | Review against R1-R12 | Review |
+| Q#9 | `tomas`: What is the $8 return label fee and shipping refund rule? | R5 Shipping. When the return is Halden Trail's error (wrong item, damaged on arrival, defective), the label is free and the original shipping fee is refunded. Otherwise the shippin | Review against R1-R12 | Review |
+| Q#10 | `tomas`: What is the refund cap when an item was already partially refunded? | R6 Cap. A refund or credit never exceeds what was paid for the returned items, less anything already refunded on them. | Review against R1-R12 | Review |
+| Q#11 | `tomas`: Which payment method do refunds go back to? | Refunds go to the original payment method. | Review against R1-R12 | Review |
+| Q#12 | `ivy`: What is the standard return window and what counts as day 0? | The day of delivery is day 0, so day 30 is inside a 30-day window and day 31 is outside. Prices include tax. R1 Return window. Unused items in original condition returned within 30 | Review against R1-R12 | Review |
+| Q#13 | `ivy`: How do we handle defective or damaged items and warranty? | R3 Defects. An item defective in normal use is covered for 1 year from delivery, worn or not. Offer a replacement first; if it is out of stock or declined, refund the item in full. | Review against R1-R12 | Review |
+| Q#14 | `ivy`: What is the rule for final sale items? | R4 Final sale. Final-sale items cannot be returned unless defective. | Review against R1-R12 | Review |
+| Q#15 | `ivy`: How do we handle incomplete returns with missing parts? | R7 Incomplete returns. An item returned without parts it was sold with gets a 15% deduction on that item. | Review against R1-R12 | Review |
+| Q#16 | `ivy`: How do we handle gift returns? | R8 Gifts. A gift recipient gets store credit only. | Review against R1-R12 | Review |
+| Q#17 | `ivy`: What should we do when a customer gives neither an order number nor a matching email? | R9 Identification. A return needs an order number or an email that matches the order. Without either, ask the customer and take no other action. | Review against R1-R12 | Review |
+| Q#18 | `ivy`: How are partial kit returns calculated? | R12 Kits. A returned kit part is refunded at kit price × part list price ÷ the sum of the kit's list prices. | Review against R1-R12 | Review |
+| Q#19 | `sam`: Which team chat channel name format do approvals use (with or without #)? | Approvals go to #refund-approvals. The team chat tools take the channel name without the #: refund-approvals. | Review against R1-R12 | Review |
+| Q#20 | `sam`: How do idempotency keys work on money calls? | Put an idempotency key on every money call (refund, credit, exchange, replacement, label), so a retry never pays twice. | Review against R1-R12 | Review |
+| Q#21 | `sam`: How does test mode work on payments? | Test mode only: every payment call goes to the test payment system, never live money. | Review against R1-R12 | Review |
+| Q#22 | `sam`: Can webhook events arrive more than once or be duplicated? | Approval decisions arrive at the app as approval.decided webhooks and can arrive twice: act once per approval_id. | Review against R1-R12 | Review |

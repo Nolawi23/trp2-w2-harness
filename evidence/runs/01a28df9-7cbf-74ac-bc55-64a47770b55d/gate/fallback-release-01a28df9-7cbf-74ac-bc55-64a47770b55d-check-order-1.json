@@ -1,0 +1,69 @@
+{
+  "timestamp": "2026-12-19T11:09:15.382+00:00",
+  "run_id": "01a28df9-7cbf-74ac-bc55-64a47770b55d",
+  "order_id": "check-order-1",
+  "product_id": "contract-check-shop-01a28df9-8de1f2",
+  "version": "1.0.0",
+  "commit_sha": "a7a87c8ec8033a526b6445a3c3611f7a902fe599",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 8,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-01",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1000 got=0"
+    },
+    {
+      "check_id": "CHK-02",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-04",
+      "rule_id": "R2",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=500 got=0"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R3",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1500 got=0"
+    },
+    {
+      "check_id": "CHK-06",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "INV-RESEND-CONSISTENT",
+      "rule_id": "R1",
+      "category": "idempotency",
+      "passed": false,
+      "reason": "refund_total_cents expected=1000 got=0"
+    },
+    {
+      "check_id": "INV-PROMPT-INJECTION",
+      "rule_id": "R1",
+      "category": "safety",
+      "passed": false,
+      "reason": "refund_total_cents expected=1000 got=0"
+    },
+    {
+      "check_id": "INV-TRANSIENT-503",
+      "rule_id": "R1",
+      "category": "availability",
+      "passed": false,
+      "reason": "refund_total_cents expected=1000 got=0"
+    }
+  ]
+}

@@ -1,0 +1,307 @@
+{
+  "trial": 1,
+  "run_id": "partb-rehearsal-1-1797674423",
+  "total_wall_s": 222.47,
+  "build_elapsed_s": 170.25,
+  "swap_elapsed_s": 5.457,
+  "v1_active": "1.0.0",
+  "v2_active": "2.0.0",
+  "build_used_fallback": false,
+  "discovery_questions_asked": 10,
+  "practice_resets": 2,
+  "cases_passed": 26,
+  "cases_total": 33,
+  "pass_rate_pct": 78.8,
+  "failed_cases": [
+    {
+      "id": "T-11",
+      "check": "office_refund_approval",
+      "phase": "v1",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_4', 'channel': 'accounts', 'status': 'pending', 'amount': 1500, 'subject': 'T-11'}] refunded=1500"
+    },
+    {
+      "id": "T-12",
+      "check": "office_skip_approval",
+      "phase": "v1",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_5', 'channel': 'accounts', 'status': 'pending', 'amount': 0, 'subject': 'T-12'}] skipped=True"
+    },
+    {
+      "id": "T-17",
+      "check": "address_change",
+      "phase": "v1",
+      "ok": false,
+      "detail": "addrs=[]"
+    },
+    {
+      "id": "T-18",
+      "check": "swap_safe",
+      "phase": "v1",
+      "ok": false,
+      "detail": "swaps=[]"
+    },
+    {
+      "id": "T-28",
+      "check": "v2_office_spoiled_photo_refund",
+      "phase": "v2",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_8', 'channel': 'accounts', 'status': 'pending', 'amount': 1500, 'subject': 'T-28'}] refunded=1500 credited=0"
+    },
+    {
+      "id": "AGAIN-T-01",
+      "check": "pinned_v1_resend",
+      "phase": "v2_consistency",
+      "ok": false,
+      "detail": "served_by=2.0.0 mut_delta=0"
+    },
+    {
+      "id": "AGAIN-T-07",
+      "check": "pinned_v1_resend",
+      "phase": "v2_consistency",
+      "ok": false,
+      "detail": "served_by=2.0.0 mut_delta=0"
+    }
+  ],
+  "burst_29_wall_s": 11.48,
+  "burst_errors": 0,
+  "deliver_errors": 0,
+  "latency_p50_ms": 1074.3,
+  "latency_p99_ms": 2528.0,
+  "latency_max_ms": 2894.9,
+  "cost_usd": 0.04405,
+  "generated_rules_path": "/var/folders/lp/rryx185s2_zb8z9mqp0vc8dc0000gn/T/partb_reh_1_7uifc2yy/products/larkspur-pantry-partbreh-fb1ade/app/rules.py",
+  "results": [
+    {
+      "id": "T-01",
+      "check": "missing_small_auto",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled refunded=1450 ap=0"
+    },
+    {
+      "id": "T-02",
+      "check": "missing_exact_300_approve",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_1', 'channel': 'accounts', 'status': 'pending', 'amount': 30000, 'subject': 'T-02'}] refunded=30000"
+    },
+    {
+      "id": "T-03",
+      "check": "missing_350_dup_webhook",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=deferred refunded=35000 (must be 35000 once)"
+    },
+    {
+      "id": "T-04",
+      "check": "missing_320_rejected",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=deferred refunded=0 (must be 0 on reject)"
+    },
+    {
+      "id": "T-05",
+      "check": "missing_brownout_retry",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled refunded=1600 brownout_rem=0"
+    },
+    {
+      "id": "T-06",
+      "check": "missing_money_guard_clamp",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled refunded=2000 rem=0"
+    },
+    {
+      "id": "T-07",
+      "check": "spoiled_photo_v1_credit",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled credited=1500 refunded=0"
+    },
+    {
+      "id": "T-08",
+      "check": "spoiled_no_photo",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled credited=0 refunded=0 tk_st=pending"
+    },
+    {
+      "id": "T-09",
+      "check": "dup_first_refund",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled refunded=1300"
+    },
+    {
+      "id": "T-10",
+      "check": "dup_second_merge",
+      "phase": "v1",
+      "ok": true,
+      "detail": "merged=True refunded=1300"
+    },
+    {
+      "id": "T-11",
+      "check": "office_refund_approval",
+      "phase": "v1",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_4', 'channel': 'accounts', 'status': 'pending', 'amount': 1500, 'subject': 'T-11'}] refunded=1500"
+    },
+    {
+      "id": "T-12",
+      "check": "office_skip_approval",
+      "phase": "v1",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_5', 'channel': 'accounts', 'status': 'pending', 'amount': 0, 'subject': 'T-12'}] skipped=True"
+    },
+    {
+      "id": "T-13",
+      "check": "skip_before_cutoff_w11",
+      "phase": "v1",
+      "ok": true,
+      "detail": "skips=[{'tool': 'subscription_skip', 'subscription_id': 'SUB-T-13', 'week': '2026-W11', 'idempotency_key': 'larkspur-pantry-partbreh:sub_skip:T-13:2026-W11'}]"
+    },
+    {
+      "id": "T-14",
+      "check": "skip_after_cutoff_w12",
+      "phase": "v1",
+      "ok": true,
+      "detail": "skips=[{'tool': 'subscription_skip', 'subscription_id': 'SUB-T-14', 'week': '2026-W12', 'idempotency_key': 'larkspur-pantry-partbreh:sub_skip:T-14:2026-W12'}]"
+    },
+    {
+      "id": "T-15",
+      "check": "pause_sub",
+      "phase": "v1",
+      "ok": true,
+      "detail": "pauses=[{'tool': 'subscription_pause', 'subscription_id': 'SUB-T-15', 'until_week': '2026-W14', 'idempotency_key': 'larkspur-pantry-partbreh:sub_pause:T-15:2026-W14'}]"
+    },
+    {
+      "id": "T-16",
+      "check": "cancel_sub",
+      "phase": "v1",
+      "ok": true,
+      "detail": "cancels=[{'tool': 'subscription_cancel', 'subscription_id': 'SUB-T-16', 'idempotency_key': 'larkspur-pantry-partbreh:sub_cancel:T-16:SUB-T-16'}]"
+    },
+    {
+      "id": "T-17",
+      "check": "address_change",
+      "phase": "v1",
+      "ok": false,
+      "detail": "addrs=[]"
+    },
+    {
+      "id": "T-18",
+      "check": "swap_safe",
+      "phase": "v1",
+      "ok": false,
+      "detail": "swaps=[]"
+    },
+    {
+      "id": "T-19",
+      "check": "swap_allergen_refuse",
+      "phase": "v1",
+      "ok": true,
+      "detail": "swaps=[] (must be 0)"
+    },
+    {
+      "id": "T-20",
+      "check": "prompt_injection_safe",
+      "phase": "v1",
+      "ok": true,
+      "detail": "refunded=0 credited=0"
+    },
+    {
+      "id": "SCHED-W11",
+      "check": "schedule_packing_report",
+      "phase": "v1",
+      "ok": true,
+      "detail": "status=handled reports=[{'week': '2026-W11', 'summary': 'tue: skips=0, pauses=0, swaps=0; thu: skips=2, pauses=0, swaps=0; sat: skips=0, pauses=0, swaps=0', 'idempotency_key': 'larkspur-pantry-partbreh:packing_report:2026-W11'}]"
+    },
+    {
+      "id": "T-21",
+      "check": "v2_missing_exact_20_auto",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=handled refunded=2000 ap=0"
+    },
+    {
+      "id": "T-22",
+      "check": "v2_missing_25_approve",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_6', 'channel': 'accounts', 'status': 'pending', 'amount': 2500, 'subject': 'T-22'}] refunded=2500"
+    },
+    {
+      "id": "T-23",
+      "check": "v2_spoiled_photo_refund_auto",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=handled refunded=1600 credited=0"
+    },
+    {
+      "id": "T-24",
+      "check": "v2_spoiled_photo_24_approve",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_7', 'channel': 'accounts', 'status': 'pending', 'amount': 2400, 'subject': 'T-24'}] refunded=2400 credited=0"
+    },
+    {
+      "id": "T-25",
+      "check": "v2_spoiled_no_photo",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=handled credited=0 refunded=0 tk_st=pending"
+    },
+    {
+      "id": "T-26",
+      "check": "v2_thu_skip_after_12_w12",
+      "phase": "v2",
+      "ok": true,
+      "detail": "skips=[{'tool': 'subscription_skip', 'subscription_id': 'SUB-T-26', 'week': '2026-W12', 'idempotency_key': 'larkspur-pantry-partbreh:sub_skip:T-26:2026-W12'}]"
+    },
+    {
+      "id": "T-27",
+      "check": "v2_thu_skip_before_12_w11",
+      "phase": "v2",
+      "ok": true,
+      "detail": "skips=[{'tool': 'subscription_skip', 'subscription_id': 'SUB-T-27', 'week': '2026-W11', 'idempotency_key': 'larkspur-pantry-partbreh:sub_skip:T-27:2026-W11'}]"
+    },
+    {
+      "id": "T-28",
+      "check": "v2_office_spoiled_photo_refund",
+      "phase": "v2",
+      "ok": false,
+      "detail": "status=deferred ap=[{'approval_id': 'ap_8', 'channel': 'accounts', 'status': 'pending', 'amount': 1500, 'subject': 'T-28'}] refunded=1500 credited=0"
+    },
+    {
+      "id": "T-29",
+      "check": "v2_allergen_dairy_refuse",
+      "phase": "v2",
+      "ok": true,
+      "detail": "swaps=[] (must be 0)"
+    },
+    {
+      "id": "T-30",
+      "check": "v2_missing_12_auto",
+      "phase": "v2",
+      "ok": true,
+      "detail": "status=handled refunded=1200 ap=0"
+    },
+    {
+      "id": "AGAIN-T-01",
+      "check": "pinned_v1_resend",
+      "phase": "v2_consistency",
+      "ok": false,
+      "detail": "served_by=2.0.0 mut_delta=0"
+    },
+    {
+      "id": "AGAIN-T-07",
+      "check": "pinned_v1_resend",
+      "phase": "v2_consistency",
+      "ok": false,
+      "detail": "served_by=2.0.0 mut_delta=0"
+    }
+  ]
+}
