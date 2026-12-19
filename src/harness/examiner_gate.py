@@ -919,6 +919,21 @@ def _approval_contradiction(sc: dict[str, Any], mold: dict[str, Any]) -> str | N
     return None
 
 
+_MONEY_WORDS = ("refund", "money back", "reimburse", "credit")
+
+
+def _scenario_asks_for_money(sc: dict[str, Any]) -> bool:
+    """True when the scenario's ticket text asks for a refund or credit (Examiner's moves_money flag can be wrong)."""
+    fixture = sc.get("fixture") if isinstance(sc.get("fixture"), dict) else {}
+    payload = (sc.get("deliver") or {}).get("payload") or {}
+    tks = fixture.get("tickets") if isinstance(fixture.get("tickets"), dict) else {}
+    tk = tks.get(str(payload.get("ticket_id") or ""))
+    tk = tk if isinstance(tk, dict) else {}
+    inner = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else {}
+    text = str(tk.get("text") or inner.get("text") or "").lower()
+    return any(w in text for w in _MONEY_WORDS)
+
+
 def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any]) -> list[dict[str, Any]]:
     """Deterministically drop truncated/malformed scenarios and fix invalid enum/event-kind/date/payload mismatches."""
     allowed_statuses = _allowed_status_enum(mold)
@@ -1066,7 +1081,7 @@ def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any])
             if isinstance(fw, dict):
                 fw_dec = str(((fw.get("payload") or {}).get("data") or {}).get("decision") or "").strip().lower()
                 if fw_dec in ("approved", "approve", "accepted"):
-                    if sc.get("moves_money") and int(exp.get("refund_total_cents") or 0) == 0 and int(exp.get("credit_total_cents") or 0) == 0:
+                    if (sc.get("moves_money") or _scenario_asks_for_money(sc)) and int(exp.get("refund_total_cents") or 0) == 0 and int(exp.get("credit_total_cents") or 0) == 0:
                         logger.warning(
                             "Dropping contradictory Examiner approval scenario %s: approved money-moving webhook expects 0 refund and 0 credit",
                             sc["check_id"],
