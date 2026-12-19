@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import httpx
 
-from harness.mcp_client import DEFAULT_MCP_TIMEOUT, MCPError, MCPHttpClient
+from harness.mcp_client import DEFAULT_MCP_TIMEOUT, MCPError, MCPHttpClient, MCPToolError
 from harness.redaction import redact_data
 
 logger = logging.getLogger(__name__)
@@ -253,13 +254,41 @@ class WorldMCPClient:
         if image_digest:
             release["image_digest"] = image_digest
 
-        return await self.call_factory_tool(
+        return await self._call_factory_tool_retrying(
             "mark_build_complete",
             {
                 "order_id": order_id,
                 "release": release,
             },
         )
+
+    async def _call_factory_tool_retrying(
+        self, name: str, arguments: dict[str, Any], waits: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0)
+    ) -> Any:
+        """Retry a one-shot factory call on transient platform errors (internal / busy / try again).
+
+        Never retries run_ended or other definite tool errors. Total extra wait <= ~60 s.
+        """
+        for attempt in range(len(waits) + 1):
+            try:
+                return await self.call_factory_tool(name, arguments)
+            except MCPError as exc:
+                text = str(getattr(exc, "tool_message", "") or exc).lower()
+                transient = (
+                    not isinstance(exc, MCPToolError)
+                    or '"internal"' in text
+                    or "try again" in text
+                    or "busy" in text
+                    or "503" in text
+                )
+                if "run_ended" in text or "run has ended" in text or not transient or attempt >= len(waits):
+                    raise
+                logger.warning(
+                    "Factory tool %s transient failure (attempt %d), retrying in %.0fs: %s",
+                    name, attempt + 1, waits[attempt], type(exc).__name__,
+                )
+                await asyncio.sleep(waits[attempt])
+        raise RuntimeError("unreachable")
 
     async def call_report_change_live(
         self,
@@ -275,4 +304,4 @@ class WorldMCPClient:
         }
         if commit_sha:
             args["commit_sha"] = commit_sha
-        return await self.call_factory_tool("report_change_live", args)
+        return await self._call_factory_tool_retrying("report_change_live", args)
