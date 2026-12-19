@@ -32,7 +32,7 @@ from harness.storage import StateStore
 from harness.world_client import DiscoveredWorldTools, WorldMCPClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BANK_PATH = REPO_ROOT / "src" / "harness" / "larkspur_questions.yaml"
+BANK_PATH = REPO_ROOT / "tests" / "fixtures" / "generic_questions.yaml"
 
 
 def _make_store(tmp_path: Path) -> StateStore:
@@ -47,17 +47,17 @@ def _make_store(tmp_path: Path) -> StateStore:
 
 def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
     bank, bg_lines = load_question_bank_config(BANK_PATH)
-    assert len(bank) == 43
-    assert len(bg_lines) == 3
+    assert len(bank) == 8
+    assert len(bg_lines) == 2
     by_persona = Counter(item["persona"] for item in bank)
-    assert dict(by_persona) == {"aoife": 13, "roisin": 10, "declan": 10, "tomas": 10}
+    assert dict(by_persona) == {"finance_lead": 3, "care_lead": 2, "ops_lead": 2, "account_mgr": 1}
 
-    assert bank[0]["question"] == "Which refunds need your approval?"
-    assert bank[1]["question"] == "Where do we ask for your approval?"
+    assert bank[0]["question"] == "Which refunds need manager approval?"
+    assert bank[1]["question"] == "Where should we post approval requests?"
 
     seen_topics: set[tuple[str, str]] = set()
     for item in bank:
-        assert item["persona"] in ("roisin", "declan", "aoife", "tomas")
+        assert item["persona"] in ("finance_lead", "care_lead", "ops_lead", "account_mgr")
         assert item["topic"]
         assert item["why"]
         q = item["question"]
@@ -68,24 +68,18 @@ def test_a1_question_bank_schema_counts_and_single_ask_known_facts() -> None:
         seen_topics.add(key)
 
     by_topic = {item["topic"]: item for item in bank}
-    assert by_topic["gift_card_orders"]["question"] == "Are there special rules for gift card orders?"
-    assert by_topic["final_sale_orders"]["question"] == "Are there special rules for final sale orders?"
-    assert by_topic["missing_details"]["question"] == "What if a customer doesn't give their order number?"
-    assert by_topic["office_address_change"]["question"] == "Can office accounts change their delivery address?"
-    assert by_topic["office_meal_swaps"]["question"] == "Can office accounts swap meals?"
-    for no_fu in ("approval_which_refunds", "approval_channel", "packing_cutoffs", "missing_and_spoiled", "reply_signature"):
+    for no_fu in ("approval_threshold", "approval_channel"):
         assert by_topic[no_fu].get("allow_followup") is False
-    assert [q["topic"] for q in bank[-3:]] == ["packing_cutoffs", "missing_and_spoiled", "reply_signature"]
 
-    # C1 #4 & #5: templates are single-question, approval template deleted, _DEFLECTION_RE has no Larkspur strings
-    ch_fu = _build_detail_followup("aoife", "chan", "Post requests in the #accounts channel.")
-    off_fu = _build_detail_followup("tomas", "off", "Office accounts are billed on monthly invoices.")
-    app_fu = _build_detail_followup("aoife", "app", "Large refunds require manager approval.")
+    # Templates are single-question, approval template deleted, _DEFLECTION_RE has no client strings
+    ch_fu = _build_detail_followup("finance_lead", "chan", "Post requests in the #finance channel.")
+    off_fu = _build_detail_followup("account_mgr", "off", "Office accounts are billed on monthly invoices.")
+    app_fu = _build_detail_followup("finance_lead", "app", "Large refunds require manager approval.")
     assert ch_fu is not None and "status" not in ch_fu.lower()
     assert off_fu is not None and "status" not in off_fu.lower()
     assert app_fu is not None and "rejected" not in app_fu.lower()
-    for larkspur_str in ("office customers", "sunday evenings", "skips, pauses"):
-        assert larkspur_str not in _DEFLECTION_RE.pattern.lower()
+    for client_str in ("office customers", "sunday evenings", "skips, pauses"):
+        assert client_str not in _DEFLECTION_RE.pattern.lower()
 
 
 def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path: Path) -> None:
@@ -195,8 +189,22 @@ def test_a2_discovery_shared_counter_followups_and_no_retry_on_repeats(tmp_path:
 
 
 def test_c1_slot_reservation_asks_all_41_primaries_when_every_reply_novel(tmp_path: Path) -> None:
-    """C1 #1 MUST: 41 primaries, every reply novel -> all 41 primaries asked, total calls <= 55."""
+    """C1 #1 MUST: 43 primaries, every reply novel -> all 43 primaries asked, total calls <= 55."""
     store = _make_store(tmp_path)
+    personas = ("care_lead", "ops_lead", "finance_lead", "account_mgr")
+    synth_bank = tmp_path / "synth_43_bank.yaml"
+    yaml_lines = ["questions:"]
+    for i in range(43):
+        p = personas[i % len(personas)]
+        yaml_lines.extend(
+            [
+                f"  - persona: {p}",
+                f"    topic: topic_{i:02d}",
+                f'    question: "What is the policy rule for generic topic {i}?"',
+                f'    why: "Generic slot reservation test #{i}"',
+            ]
+        )
+    synth_bank.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
 
     class _AllNovelWorld:
         def __init__(self) -> None:
@@ -206,12 +214,7 @@ def test_c1_slot_reservation_asks_all_41_primaries_when_every_reply_novel(tmp_pa
             return {
                 "ok": True,
                 "data": {
-                    "personas": [
-                        {"id": "roisin"},
-                        {"id": "declan"},
-                        {"id": "aoife"},
-                        {"id": "tomas"},
-                    ]
+                    "personas": [{"id": p} for p in personas]
                 },
             }
 
@@ -247,7 +250,7 @@ def test_c1_slot_reservation_asks_all_41_primaries_when_every_reply_novel(tmp_pa
                 request_text="Build desk",
                 virtual_now="2026-03-08T18:00:00Z",
                 max_questions=55,
-                question_bank_path=BANK_PATH,
+                question_bank_path=synth_bank,
                 ask_retry_delay_s=0.0,
             )
             primaries = [q for q in bundle.qa if str(q.get("source", "")).startswith("bank:")]

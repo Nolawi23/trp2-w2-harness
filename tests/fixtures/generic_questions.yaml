@@ -1,0 +1,48 @@
+# Generic question-bank fixture for unit tests (zero client values).
+
+background_lines:
+  - "i look after business accounts"
+  - "most tickets arrive on monday mornings"
+
+questions:
+  - persona: finance_lead
+    topic: approval_threshold
+    question: "Which refunds need manager approval?"
+    why: "Verify refund approval threshold."
+    allow_followup: false
+
+  - persona: finance_lead
+    topic: approval_channel
+    question: "Where should we post approval requests?"
+    why: "Verify approval channel name."
+    allow_followup: false
+
+  - persona: finance_lead
+    topic: credit_vs_refund
+    question: "When should we issue store credit instead of a refund?"
+    why: "Verify refund versus store credit policy."
+
+  - persona: care_lead
+    topic: duplicate_tickets
+    question: "How should we handle duplicate tickets from one customer?"
+    why: "Verify duplicate ticket merge rule."
+
+  - persona: care_lead
+    topic: missing_order_id
+    question: "What if a customer omits their order number?"
+    why: "Verify missing identifier fallback."
+
+  - persona: ops_lead
+    topic: schedule_cutoffs
+    question: "When are the order modification cutoffs?"
+    why: "Verify modification cutoff schedule."
+
+  - persona: ops_lead
+    topic: weekly_report
+    question: "What counts go into the weekly operations report?"
+    why: "Verify scheduled report fields."
+
+  - persona: account_mgr
+    topic: vip_accounts
+    question: "How do we identify business accounts?"
+    why: "Verify business-account routing rule."
