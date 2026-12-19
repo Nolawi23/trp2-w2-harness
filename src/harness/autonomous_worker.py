@@ -79,6 +79,18 @@ def _world_wait_until_epoch(world: dict[str, Any], *, now: float | None = None) 
     return exp - PHASE2_RESERVE_S - MIN_BUILD_S
 
 
+_TERMINAL_RUN_RE = re.compile(
+    r'"code"\s*:\s*"run_ended"|\brun_ended\b|MCP HTTP 401\b|\btoken[_ ]expired\b|\bexpired[_ ]token\b|\binvalid_token\b',
+    re.IGNORECASE,
+)
+TERMINAL_RUNS_FILE = "terminal-runs.json"
+
+
+def _is_terminal_run_error(exc: BaseException) -> bool:
+    """True when the run is over for good: error code run_ended, or a 401 / expired token."""
+    return bool(_TERMINAL_RUN_RE.search(str(exc)))
+
+
 def _is_transient_world_error(exc: BaseException) -> bool:
     """Timeouts, connection errors and HTTP 5xx from the world are outages, not order failures."""
     if isinstance(exc, (httpx.TransportError, asyncio.TimeoutError)):
@@ -220,6 +232,50 @@ class AutonomousOrderWorker:
         except Exception as exc:
             logger.warning("Could not clear pending order file: %s", type(exc).__name__)
 
+    def _terminal_runs_path(self) -> Path:
+        return self.store.db_path.parent / TERMINAL_RUNS_FILE
+
+    def _load_terminal_runs(self) -> dict[str, Any]:
+        path = self._terminal_runs_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except Exception as exc:
+            logger.warning("Unreadable %s (%s); treating as empty", path.name, type(exc).__name__)
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def is_run_terminal(self, run_id: str) -> bool:
+        return str(run_id) in self._load_terminal_runs()
+
+    def mark_run_terminal(self, run_id: str, *, order_id: str | None, reason: str) -> None:
+        """Record a run as ended (never resumed or called again) and its order as failed/run_ended. Adds state only."""
+        data = self._load_terminal_runs()
+        entry = data.setdefault(str(run_id), {"reason": reason[:200], "marked_at": utc_now_iso(), "orders": []})
+        if order_id and order_id not in entry.setdefault("orders", []):
+            entry["orders"].append(order_id)
+        try:
+            path = self._terminal_runs_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.warning("Could not persist terminal run %s: %s", run_id, type(exc).__name__)
+        if order_id:
+            try:
+                self.store.update_order_status(
+                    order_id, run_id=run_id, state="failed", stage="run_ended", note=reason[:300]
+                )
+            except Exception as exc:
+                logger.warning("Could not mark order %s terminal: %s", order_id, type(exc).__name__)
+        self.store.append_ledger_log(
+            run_id=run_id,
+            order_id=order_id,
+            stage="run_terminal",
+            status="ok",
+            details={"reason": reason[:200]},
+        )
+
     def _discovery_cap(self, run_id: str, order_id: str) -> int:
         """55 minus ask_person calls already logged for this order (so a resumed order never exceeds the cap)."""
         prior = 0
@@ -317,7 +373,25 @@ class AutonomousOrderWorker:
             except Exception as exc:
                 logger.warning("Skipping unreadable pending order file %s: %s", path.name, type(exc).__name__)
                 continue
+            saved_env = str(saved.get("env") or "").strip()
+            if not saved_env:
+                logger.warning(
+                    "Not resuming order %s (run %s): no env recorded in %s; skipping", order_id, run_id, path.name
+                )
+                continue
+            if saved_env != self.config.env:
+                logger.info(
+                    "Not resuming order %s (run %s): saved for env=%s, worker env=%s",
+                    order_id, run_id, saved_env, self.config.env,
+                )
+                continue
+            if self.is_run_terminal(run_id):
+                logger.info("Not resuming order %s: run %s has ended", order_id, run_id)
+                continue
             rec = self.store.get_order(order_id, run_id=run_id)
+            if rec is not None and rec.stage == "run_ended":
+                logger.info("Not resuming order %s: marked run_ended", order_id)
+                continue
             if rec is not None and rec.state == "live":
                 self._clear_pending_order(order_id, run_id)
                 continue
@@ -361,6 +435,9 @@ class AutonomousOrderWorker:
         virtual_now: str,
         world: dict[str, Any],
     ) -> None:
+        if self.is_run_terminal(run_id):
+            logger.warning("Ignoring order %s: run %s has ended", order_id, run_id)
+            return
         mcp_url = str((world or {}).get("mcp_url") or "").strip()
         is_change = kind == "change"
         target_version = (
@@ -410,6 +487,7 @@ class AutonomousOrderWorker:
                 "request_text": request_text,
                 "virtual_now": virtual_now,
                 "world": dict(world or {}),
+                "env": self.config.env,
                 "saved_at": utc_now_iso(),
             }
         )
@@ -933,6 +1011,10 @@ class AutonomousOrderWorker:
             )
         except Exception as exc:
             err = redact_string(f"{type(exc).__name__}: {exc}")
+            if _is_terminal_run_error(exc):
+                logger.error("Run %s has ended or its token is invalid; order %s is terminal: %s", run_id, order_id, err[:200])
+                self.mark_run_terminal(run_id, order_id=order_id, reason=err)
+                return
             logger.exception("Autonomous order %s failed: %s", order_id, err)
             self.store.append_ledger_log(
                 run_id=run_id,
@@ -1073,6 +1155,8 @@ class AutonomousOrderWorker:
             logger.warning("Background change repair failed (keeping hot-swapped v%s): %s", base_version, redact_string(str(exc)))
 
     async def _drain_webhooks_safe(self, *, run_id: str, product_id: str) -> None:
+        if self.is_run_terminal(run_id):
+            return
         try:
             await self.process_manager.drain_webhooks(run_id=run_id, product_id=product_id)
         except Exception as exc:

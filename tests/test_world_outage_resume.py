@@ -222,6 +222,7 @@ def test_resume_pending_order_after_restart(tmp_path: Path) -> None:
                             "app_token": world.app_token,
                             "expires_at": _iso(expires),
                         },
+                        "env": "dev",
                     }
                 )
 
@@ -246,6 +247,97 @@ def test_resume_pending_order_after_restart(tmp_path: Path) -> None:
             assert len(world.build_completes) == 1
             names = sorted(p.name for p in state_dir.glob("pending-autonomous-*.json"))
             assert names == ["pending-autonomous-run-expired-ord-old.json"]
+        finally:
+            await worker.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def _pending(order_id: str, run_id: str, world: Any, env: str | None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "order_id": order_id,
+        "run_id": run_id,
+        "kind": "change",
+        "product_id": f"demo-{order_id}",
+        "client_name": "Demo Co",
+        "request_text": "Change something",
+        "virtual_now": "2026-03-08T18:00:00Z",
+        "world": {
+            "mcp_url": "https://simhours.10academy.org/api/mcp",
+            "factory_token": world.factory_token,
+            "app_token": world.app_token,
+            "expires_at": _iso(datetime.now(timezone.utc) + timedelta(hours=2)),
+        },
+    }
+    if env is not None:
+        out["env"] = env
+    return out
+
+
+def test_terminal_run_error_classification() -> None:
+    from harness.autonomous_worker import _is_terminal_run_error
+
+    ended = MCPError(
+        'MCPToolError: MCP tool \'report_change_live\' failed: {"data":null,"error":{"code":"run_ended","message":"the run has ended"}}'
+    )
+    assert _is_terminal_run_error(ended)
+    assert _is_terminal_run_error(MCPError("MCP HTTP 401 from https://x: bad token"))
+    assert _is_terminal_run_error(RuntimeError("token_expired"))
+    assert not _is_terminal_run_error(MCPError("MCP HTTP 503 from https://x"))
+
+
+def test_run_ended_marks_order_and_run_terminal_and_never_resumes(tmp_path: Path) -> None:
+    world = FakeHaldenWorld(wrap_inner_result=True)
+
+    async def _run() -> None:
+        store = _make_store(tmp_path)
+        worker, fd = _make_worker(tmp_path, store, world.transport())
+
+        async def _ended(*args: Any, **kwargs: Any) -> Any:
+            raise MCPError('MCP tool failed: {"data":null,"error":{"code":"run_ended","message":"the run has ended"}}')
+
+        worker._discover_with_wait = _ended  # type: ignore[method-assign]
+        try:
+            await fd.submit_order(
+                {
+                    "order_id": "ord-end",
+                    "run_id": "run-ended",
+                    "kind": "new_product",
+                    "client_name": "Demo Co",
+                    "request_text": "Build desk",
+                    "virtual_now": "2026-03-08T18:00:00Z",
+                    "world": _pending("x", "y", world, None)["world"],
+                }
+            )
+            await fd.drain_background_tasks(timeout=30.0)
+            assert worker.is_run_terminal("run-ended")
+            rec = store.get_order("ord-end", run_id="run-ended")
+            assert rec is not None and rec.stage == "run_ended"
+            # pending file is kept (nothing deleted) but never resumed
+            assert list((tmp_path / "state").glob("pending-autonomous-run-ended-*.json"))
+            assert await worker.resume_pending_orders() == []
+            assert any(r["stage"] == "run_terminal" for r in _ledger(tmp_path, "run-ended"))
+        finally:
+            await worker.aclose()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_resume_skips_other_env_missing_env_and_terminal_runs(tmp_path: Path) -> None:
+    world = FakeHaldenWorld(wrap_inner_result=True)
+
+    async def _run() -> None:
+        store = _make_store(tmp_path)
+        worker, fd = _make_worker(tmp_path, store, world.transport())  # env=dev
+        try:
+            worker._save_pending_order(_pending("ord-graded", "run-g", world, "graded"))
+            worker._save_pending_order(_pending("ord-noenv", "run-n", world, None))
+            worker._save_pending_order(_pending("ord-ended", "run-e", world, "dev"))
+            worker.mark_run_terminal("run-e", order_id=None, reason="run_ended")
+            assert await worker.resume_pending_orders() == []
+            assert len(list((tmp_path / "state").glob("pending-autonomous-*.json"))) == 3  # nothing deleted
         finally:
             await worker.aclose()
             store.close()
