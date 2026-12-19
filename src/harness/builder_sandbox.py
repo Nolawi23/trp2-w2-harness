@@ -670,15 +670,16 @@ CRITICAL DESIGN CONTRACT FOR `app/rules.py` (B3):
        shift_iso_week,                 # (week_str, delta_weeks) -> str
    )
    ```
-   Using these verified generic helpers keeps `app/rules.py` concise (~90-140 lines!), bug-free, and 100% Mold-driven!
+   Using these verified generic helpers keeps `app/rules.py` concise (~90-170 lines!), bug-free, and 100% Mold-driven!
 3. EXACT PURE INTERFACE & INPUT KEYS:
    - `decide(*, ticket, order, subscription, payments, cutoffs, duplicate_tickets, classification, virtual_now, mold) -> dict[str, Any]`
      * `ticket`: `{"ticket_id", "order_id", "customer", "email", "text", "injection_detected", "merged_into", "status"}`
      * `order`: `{"order_id", "customer", "total", "paid", "remaining", "meal_price", "meals", "lines", "delivery_day", "address", "subscription_id"}`
      * `subscription`: `{"subscription_id", "customer", "status", "delivery_day", "allergens", "meals"}`
      * `payments`: `{"order_id", "paid", "refunded", "credited", "remaining"}` (dict, NOT list!)
-     * `classification`: `{"intent": str, "slots": {"has_photo": bool, "target_week": str|None, "week": str|None, "until_week": str|None, "new_address": str|None, "address": str|None, "meal": str|None, "item_count": int}}`
+     * `classification`: `{"intent": str, "slots": {"has_photo": bool, "target_week": str|None, "week": str|None, "until_week": str|None, "new_address": str|None, "address": str|None, "meal": str|None, "item_count": int, "amount_minor": int|None}}` (`amount_minor` = amount the customer stated, in minor units; None if no amount was stated. There is NO `amount` slot.)
      * `app_tool_names = mold.get("app_tool_names") or (mold.get("world_tools") or {}).get("app_tool_names") or []`
+     * `mold["valid_ticket_statuses"]` is a LIST of strings (check membership with `in`; NEVER call `.get` on it). Map status keys through `mold["params"]["default_statuses"]` (a dict, e.g. key `"solved"`).
    - `decide_schedule(*, event, stats, mold) -> dict[str, Any]`
 4. RETURN FORMAT:
    `{"deliver_status": "handled"|"deferred", "summary": str, "rules_applied": list[str], "record_stat": {"kind": "skip|pause|swap|cancel|address", "delivery_day": str, "week": str}|None, "actions": [...]}`
@@ -705,9 +706,10 @@ CRITICAL DESIGN CONTRACT FOR `app/rules.py` (B3):
      * For `missing_item`: `amt = resolve_item_amount(...)`; `act_kind = missing_policy["action"]` (`"refund"` or `"credit"`). Call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=act_kind, amount_minor=amt)`. If matched -> `request_approval` (`deliver_status="deferred"`). Else execute directly + `reply` + `set_status(solved)`.
      * For `spoiled_item` (with photo): `amt = resolve_item_amount(...)`; `act_kind = spoiled_policy["with_photo_action"]` (`"credit"` or `"refund"`). Call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=act_kind, amount_minor=amt)`. If matched -> `request_approval`. Else execute (`issue_credit` if `"credit"` else `refund`) + `reply` + `set_status(solved)`.
      * For `skip` / `pause` / `cancel` / `meal_swap` / `address_change` (also check `subscription_skip`, `subscription_pause`, `subscription_cancel`): compute `(eff_week, after_cutoff) = resolve_effective_week(...)`. ALWAYS call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=intent, amount_minor=0)` FIRST (EVEN IF `new_address` or `meal` slot is None!). If matched (e.g. office/corp prefix) -> `request_approval` (`deliver_status="deferred"`) with the world action (when slots present) + `reply` + `set_status(solved)` in `deferred_actions`! Else execute the world action + `reply` + `set_status(solved)` + `record_stat` (`{"kind": "skip"|"pause"|"swap", "delivery_day": delivery_day, "week": eff_week}`).
+     * For a plain money request with no item reason (checked ONLY after the missing_item / spoiled_item / subscription branches above): `text_l = (ticket.get("text") or "").lower()`; it applies when `intent in ("refund", "return", "complaint", "general", "other")` and `any(w in text_l for w in ("refund", "money back", "reimburse"))`. Amount: `amt = slots.get("amount_minor")` if it is a positive int, else `int(payments.get("remaining") or order.get("remaining") or order.get("total") or 0)`; then `rem = payments.get("remaining")` and if `rem is not None`: `amt = min(amt, int(rem))`; `amt = max(0, amt)`. ALWAYS call `find_matching_approval_rule(mold=mold, customer=cust, action_scope="refund", amount_minor=amt)`. If matched -> `request_approval` (`deliver_status="deferred"`, `channel=approval_rule["channel"]`) with `[{"type": "refund", "order_id": order.get("order_id"), "amount": amt, "reason": ...}, reply, set_status(solved)]` in `deferred_actions` and `[reply, set_status(open)]` in `rejected_actions`. If NOT matched -> move ZERO money (the Mold only authorizes item-based refunds/credits), reply asking which item was missing or spoiled, `set_status(pending)`, `deliver_status="handled"`. NEVER let a plain refund request fall through to Step 6 without this approval check!
    - **Step 6 — General / unmatched customer inquiry:** ALWAYS emit a polite reply signed with `mold["reply_style"]["signature"]` + `set_status(solved)` (`deliver_status="handled"`, ZERO money) — NEVER return empty `actions=[]` for a customer ticket!
    - **Step 7 — `decide_schedule`:** If `kitchen_file_packing_report` in `app_tool_names`, compute `week = payload.get("week") or shift_iso_week(iso_week_of(localize_iso(virtual_now, tz)), -1)` and `summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)`, emit `{"type": "file_packing_report", "week": week, "summary": summary}`!
-6. KEEP `app/rules.py` UNDER 140 LINES! Output ONLY `=== FILE: app/rules.py ===`!"""
+6. KEEP `app/rules.py` UNDER 170 LINES! Output ONLY `=== FILE: app/rules.py ===`!"""
 
 
 _FILE_BLOCK_RE = re.compile(
