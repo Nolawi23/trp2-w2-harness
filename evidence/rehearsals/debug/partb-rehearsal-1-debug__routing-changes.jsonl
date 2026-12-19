@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-19T09:34:39.890+00:00","run_id":"partb-rehearsal-1-1797672290","order_id":"ord-build-1","stage":"repair_r2_v1.0.0_patch","reason":"Builder fenced-codegen fallback after: '{' was never closed (<unknown>, line 782)","before":"openrouter/openai/gpt-4.1-mini","after":"openrouter/qwen/qwen3-coder","measured_effect":"retrying_with_fresh_context"}

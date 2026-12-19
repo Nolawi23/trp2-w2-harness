@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic report generator for Final 3: builds RELEASES.md and RESULTS.md strictly from repo files.
+"""Deterministic report generator for Final 3: builds RELEASES.md and RESULTS.md strictly from tracked repo files.
 
 Re-runnable after Run 4/5:
     .venv/bin/python scripts/build_reports.py
@@ -23,23 +23,10 @@ EVIDENCE_DIR = REPO_ROOT / "evidence"
 
 FRIDAY_CUTOFF_UTC = datetime(2026, 12, 18, 6, 0, 0, tzinfo=timezone.utc)
 
-# Confirmed Sim Hours debrief scores (NOT stored inside the harness repo — sourced from Sim Hours debrief pages
-# as recorded in private notes/log.md and notes/larkspur-facts-run3.md; disclosed in CLAIMS.md).
-SIM_HOURS_SCORES: dict[str, str] = {
-    "01a27e49-7da5-7642-b720-122ed68da570": "50/100 (source: Sim Hours debrief page, 2026-12-16)",
-    "01a27ecf-4c2f-76c7-bef2-8c22d18a7e3a": "98/100 (source: Sim Hours debrief page, 2026-12-16)",
-    "01a27f2d-87b0-778f-a6ce-99d7cae74dea": "100/100 [Interim submitted] (source: Sim Hours debrief page, 2026-12-16)",
-    "01a28995-e3f2-7299-a60e-345215cfe6e8": "100/100 [safe fallback, dev] (source: Sim Hours debrief page, 2026-12-18)",
-    "01a289fe-22a4-775a-b99c-b9550b068e5a": "50/100 [discovery 2/7, safe fallback] (source: Sim Hours debrief page, 2026-12-18)",
-    "01a28a96-46fe-7738-ae96-62db44a46882": "lost to Sim Hours world outage (source: Sim Hours debrief page, 2026-12-18)",
-    "01a28d2b-1872-71ca-9ca2-8160c4edf3e2": "61/100 [discovery 7/7, --discovery-only safe fallback] (source: Sim Hours debrief page, 2026-12-19)",
-    "01a28df9-7cbf-74ac-bc55-64a47770b55d": "100/100 on 3 cases [B9 dev, safe fallback] (source: Sim Hours debrief page, 2026-12-19)",
-}
-
 RUN_LABELS: dict[str, str] = {
-    "01a27e49-7da5-7642-b720-122ed68da570": "Halden Trail Run 1 (graded)",
-    "01a27ecf-4c2f-76c7-bef2-8c22d18a7e3a": "Halden Trail Run 2 (graded)",
-    "01a27f2d-87b0-778f-a6ce-99d7cae74dea": "Halden Trail Run 3 (graded, submitted)",
+    "01a27e49-7da5-7642-b720-122ed68da570": "Halden Trail Run 1 (legacy halden worker)",
+    "01a27ecf-4c2f-76c7-bef2-8c22d18a7e3a": "Halden Trail Run 2 (legacy halden worker)",
+    "01a27f2d-87b0-778f-a6ce-99d7cae74dea": "Halden Trail Run 3 (legacy halden worker)",
     "01a28992-a0f6-76f5-9a76-f9ca294ecf96": "Contract check shop (dev, aborted/early)",
     "01a28995-e3f2-7299-a60e-345215cfe6e8": "Contract check shop (dev)",
     "01a289fe-22a4-775a-b99c-b9550b068e5a": "Larkspur Pantry Run 1 (graded)",
@@ -157,6 +144,45 @@ def _parse_git_tags(path: pathlib.Path) -> dict[str, dict[str, str]]:
     return out
 
 
+def _summarize_run_outcome_from_ledger(rows: list[dict[str, Any]]) -> str:
+    """Summarize build/gate/fallback outcome strictly from ledger rows (zero external scores)."""
+    gates: dict[str, dict[str, Any]] = {}
+    fallbacks: list[str] = []
+    skipped_builder = False
+    failed_orders: list[str] = []
+    has_mark_build = False
+
+    for r in rows:
+        st = str(r.get("stage") or "")
+        d = r.get("details") if isinstance(r.get("details"), dict) else {}
+        if st.startswith("release_gate_v"):
+            gates[st.replace("release_gate_", "")] = d
+        elif st.startswith("safe_fallback_v"):
+            fallbacks.append(st.replace("safe_fallback_", ""))
+        elif st.startswith("builder_v") and "skipped" in str(r.get("status") or "").lower() or "skipped" in str(d.get("reason") or "").lower():
+            skipped_builder = True
+        elif st == "autonomous_order" and r.get("status") == "failed":
+            err = str(r.get("error") or "failed")[:55].replace("|", "/")
+            failed_orders.append(err)
+        elif st == "mark_build_complete":
+            has_mark_build = True
+
+    if failed_orders and not has_mark_build:
+        return f"order failed ({failed_orders[0]})"
+    if skipped_builder and fallbacks:
+        return f"safe fallback ({', '.join(sorted(set(fallbacks)))}; `--discovery-only`)"
+    if gates:
+        gparts = [
+            f"{v}:{g.get('checks_passed', 0)}/{g.get('checks_total', 0)}"
+            for v, g in sorted(gates.items())
+        ]
+        fb_note = f"; safe fallback ({', '.join(sorted(set(fallbacks)))})" if fallbacks else ""
+        return f"gate {', '.join(gparts)}{fb_note}"
+    if has_mark_build:
+        return "legacy `halden_app` (no Examiner gate)"
+    return "no release"
+
+
 def build_releases_md() -> str:
     lines: list[str] = [
         "# RELEASES",
@@ -195,7 +221,6 @@ def build_releases_md() -> str:
         tags = _parse_git_tags(git_tags_path)
         by_sha = {c["sha"]: c for c in commits}
 
-        # Check all Friday-product (Larkspur) commits against Fri 18 Dec 06:00 UTC
         is_friday_product = "larkspur" in product_id.lower() or "larkspur" in client_name.lower()
         if is_friday_product:
             for c in commits:
@@ -212,7 +237,6 @@ def build_releases_md() -> str:
                 if dt is not None and dt < FRIDAY_CUTOFF_UTC:
                     friday_violations.append(rec)
 
-        # Collect versions released in ledger or git tags
         versions: list[str] = []
         gate_by_ver: dict[str, dict[str, Any]] = {}
         fallback_by_ver: dict[str, dict[str, Any]] = {}
@@ -279,12 +303,10 @@ def build_releases_md() -> str:
             if v not in versions:
                 versions.append(v)
 
-        # Skip runs with zero releases (e.g. Run 2 world outage or aborted 2-line run) — list them in Notes below
         if not versions:
             continue
 
         for v in versions:
-            # Skip non-released versions (e.g. B9 v3.0.0 failed gate and was never tagged or released)
             tag_info = tags.get(f"v{v}")
             was_released = (
                 (tag_info is not None)
@@ -322,14 +344,15 @@ def build_releases_md() -> str:
             if v in issue_by_ver:
                 issue_str = f"#{issue_by_ver[v]}"
 
-            if v in published_by_ver:
+            if v in published_by_ver and published_by_ver[v].get("mode") == "github":
+                pub_mode = f"github (`{published_by_ver[v].get('repo_url', '')}`)"
+            elif v in published_by_ver and published_by_ver[v].get("repo_url", "").startswith("https://github.com/"):
                 pub_mode = f"github (`{published_by_ver[v].get('repo_url', '')}`)"
             elif tag_info is not None:
                 pub_mode = "local bare remote (`--publish-mode local`)"
             else:
                 pub_mode = "none (legacy `HaldenOrderWorker`)"
 
-            # Gate verdict
             if v in fallback_by_ver:
                 if v in gate_by_ver:
                     g = gate_by_ver[v]
@@ -392,14 +415,26 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
     total_tokens = 0
     total_cost_usd = 0.0
 
+    ledgers_by_run: dict[str, list[dict[str, Any]]] = {}
+    run_stats: dict[str, dict[str, Any]] = {}
     per_run_rows: list[str] = []
     stage_model_agg: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
         lambda: {"calls": 0, "ok": 0, "failed": 0, "prompt": 0, "completion": 0, "total": 0, "cost": 0.0}
     )
 
+    # Load routing decisions first so per-run fallback counts are available for comparison table
+    routing_rows: list[dict[str, Any]] = []
+    routing_by_run: Counter[str] = Counter()
+    for rf in sorted(LEDGER_DIR.glob("routing-*.jsonl")):
+        for r in _read_jsonl(rf):
+            r["_source"] = f"ledger/{rf.name}"
+            routing_rows.append(r)
+            routing_by_run[str(r.get("run_id") or "")] += 1
+
     for lp in run_ledgers:
         run_id = lp.stem
         lrows = _read_jsonl(lp)
+        ledgers_by_run[run_id] = lrows
         total_ledger_lines += len(lrows)
 
         dp = DELIVERIES_DIR / f"{run_id}.jsonl"
@@ -408,7 +443,6 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         crows = _read_jsonl(cp)
         qa_count = sum(1 for c in crows if c.get("kind") == "ask_person" or "question" in c)
 
-        # Delivery outcomes & latency (completed_at - received_at)
         statuses = Counter(str(d.get("status") or "unknown") for d in drows)
         lat_ms_list: list[float] = []
         for d in drows:
@@ -421,12 +455,13 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         p50 = _percentile(lat_ms_list, 50)
         p99 = _percentile(lat_ms_list, 99)
 
-        # LLM calls in this run's ledger
         r_calls = 0
+        r_failed = 0
         r_prompt = 0
         r_comp = 0
         r_tok = 0
         r_cost = 0.0
+        providers_seen: Counter[str] = Counter()
         for r in lrows:
             if not _is_llm_call_row(r):
                 continue
@@ -440,10 +475,13 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
             cu = float(d.get("cost_usd") or 0.0)
 
             r_calls += 1
+            if r.get("status") != "ok":
+                r_failed += 1
             r_prompt += pt
             r_comp += ct
             r_tok += tt
             r_cost += cu
+            providers_seen[prov] += 1
 
             agg = stage_model_agg[(run_id[:8], st, f"{prov}/{mod}")]
             agg["calls"] += 1
@@ -462,8 +500,19 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         total_tokens += r_tok
         total_cost_usd += r_cost
 
+        outcome_str = _summarize_run_outcome_from_ledger(lrows)
+        run_stats[run_id] = {
+            "ledger_file": f"ledger/{lp.name}",
+            "calls": r_calls,
+            "failed": r_failed,
+            "fallbacks": routing_by_run.get(run_id, 0),
+            "tokens": r_tok,
+            "cost": r_cost,
+            "providers": ", ".join(f"{k}:{v}" for k, v in providers_seen.most_common()),
+            "outcome": outcome_str,
+        }
+
         label = RUN_LABELS.get(run_id, "UNMAPPED")
-        score = SIM_HOURS_SCORES.get(run_id, "UNMAPPED / N/A")
         st_str = ", ".join(f"{k}:{v}" for k, v in sorted(statuses.items())) if drows else "0"
         p50_s = f"{p50:.1f}" if p50 is not None else "N/A"
         p99_s = f"{p99:.1f}" if p99 is not None else "N/A"
@@ -475,18 +524,68 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
             src_parts.append(f"`conversations/{cp.name}`")
 
         per_run_rows.append(
-            f"| `{run_id[:8]}` | {label} | {qa_count} | {len(drows)} ({st_str}) | {p50_s} / {p99_s} | {len(lrows)} | {r_calls} | {r_tok:,} | ${r_cost:.4f} | {score} | {', '.join(src_parts)} |"
+            f"| `{run_id[:8]}` | {label} | {qa_count} | {len(drows)} ({st_str}) | {p50_s} / {p99_s} | {len(lrows)} | {r_calls} | {r_tok:,} | ${r_cost:.4f} | {outcome_str} | {', '.join(src_parts)} |"
         )
 
-    # Routing decisions from ledger/routing-*.jsonl
-    routing_rows: list[dict[str, Any]] = []
-    routing_files = sorted(LEDGER_DIR.glob("routing-*.jsonl"))
-    for rf in routing_files:
-        for r in _read_jsonl(rf):
-            r["_source"] = f"ledger/{rf.name}"
-            routing_rows.append(r)
+    # Resolve each routing fallback row to the next LLM call row in that run's ledger for the same stage
+    routing_table_lines: list[str] = []
+    for r in routing_rows:
+        ts_raw = r.get("timestamp")
+        t_ev = _parse_iso(ts_raw)
+        rid = str(r.get("run_id") or "")
+        st = str(r.get("stage") or "")
+        bef = str(r.get("before") or "")
+        aft = str(r.get("after") or "")
+        reason = str(r.get("reason") or "").replace("\n", " ").replace("|", "/")[:100]
+        raw_eff = str(r.get("measured_effect") or "").replace("\n", " ").replace("|", "/")
 
-    # Offline Part B rehearsal reports from evidence/rehearsals/
+        next_call_effect = raw_eff
+        lrows = ledgers_by_run.get(rid, [])
+        matched_lr: dict[str, Any] | None = None
+        for lr in lrows:
+            if lr.get("stage") != st or not _is_llm_call_row(lr):
+                continue
+            d = lr.get("details") or {}
+            pmod = f"{d.get('provider')}/{d.get('model')}"
+            t_lr = _parse_iso(lr.get("timestamp"))
+            if t_lr is not None and t_ev is not None and t_lr >= t_ev and pmod == aft:
+                matched_lr = lr
+                break
+
+        if matched_lr is not None:
+            md = matched_lr.get("details") or {}
+            next_call_effect = (
+                f"next call `{matched_lr.get('status')}` "
+                f"(duration_ms={matched_lr.get('duration_ms', 0)}, tokens={int(md.get('total_tokens') or 0):,})"
+            )
+        elif raw_eff.startswith("ok "):
+            next_call_effect = f"confirmation row: `{raw_eff}`"
+
+        src_cell = f"`{r['_source']}`, `ledger/{rid}.jsonl`" if rid in ledgers_by_run else f"`{r['_source']}`"
+        routing_table_lines.append(
+            f"| `{_fmt_utc(ts_raw)}` | `{rid[:8]}` | `{st}` | `{bef}` -> `{aft}` | {reason} | {next_call_effect} | {src_cell} |"
+        )
+
+    # Deliberate routing switch comparison (Before: free-tier Gemini/Groq -> After: OpenRouter)
+    switch_specs = [
+        ("Before (free-tier Gemini/Groq)", "01a28995-e3f2-7299-a60e-345215cfe6e8"),
+        ("Before (free-tier Gemini/Groq)", "01a289fe-22a4-775a-b99c-b9550b068e5a"),
+        ("After (OpenRouter, 1-call `--discovery-only`)", "01a28d2b-1872-71ca-9ca2-8160c4edf3e2"),
+        ("After (OpenRouter, full autonomous build)", "01a28df9-7cbf-74ac-bc55-64a47770b55d"),
+    ]
+    switch_rows: list[str] = []
+    for period, rid in switch_specs:
+        rs = run_stats.get(rid)
+        if not rs:
+            continue
+        fail_pct = (100.0 * rs["failed"] / rs["calls"]) if rs["calls"] else 0.0
+        switch_rows.append(
+            f"| {period} | `{rid[:8]}` | {rs['calls']} | {rs['failed']} ({fail_pct:.1f}%) | "
+            f"{rs['fallbacks']} | {rs['tokens']:,} | ${rs['cost']:.4f} | {rs['outcome']} | "
+            f"`{rs['ledger_file']}`, `ledger/routing-changes.jsonl` |"
+        )
+
+    # Offline Part B rehearsal reports + tracked debug ledger spend
     rehearsal_lines: list[str] = []
     for rep_path in sorted((EVIDENCE_DIR / "rehearsals").glob("partb-rehearsal-*-report.json")):
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -498,14 +597,41 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
             f"${float(rep.get('cost_usd') or 0.0):.4f} | `{rel_rep}` |"
         )
 
+    debug_dir = EVIDENCE_DIR / "rehearsals" / "debug"
+    debug_calls = 0
+    debug_cost = 0.0
+    debug_files_with_calls = 0
+    if debug_dir.exists():
+        for dp_file in sorted(debug_dir.glob("*.jsonl")):
+            fc = 0
+            for r in _read_jsonl(dp_file):
+                d = r.get("details")
+                if isinstance(d, dict) and "cost_usd" in d and d.get("model") != "none":
+                    fc += 1
+                    debug_cost += float(d["cost_usd"] or 0.0)
+            if fc:
+                debug_files_with_calls += 1
+                debug_calls += fc
+
+    r95 = run_stats.get("01a28995-e3f2-7299-a60e-345215cfe6e8", {"calls": 0, "failed": 0, "fallbacks": 0, "cost": 0.0})
+    rfe = run_stats.get("01a289fe-22a4-775a-b99c-b9550b068e5a", {"calls": 0, "failed": 0, "fallbacks": 0, "cost": 0.0})
+    r2b = run_stats.get("01a28d2b-1872-71ca-9ca2-8160c4edf3e2", {"calls": 0, "failed": 0, "fallbacks": 0, "cost": 0.0})
+    rf9 = run_stats.get("01a28df9-7cbf-74ac-bc55-64a47770b55d", {"calls": 0, "failed": 0, "fallbacks": 0, "cost": 0.0})
+    p95 = (100.0 * r95["failed"] / r95["calls"]) if r95["calls"] else 0.0
+    pfe = (100.0 * rfe["failed"] / rfe["calls"]) if rfe["calls"] else 0.0
+    p2b = (100.0 * r2b["failed"] / r2b["calls"]) if r2b["calls"] else 0.0
+    pf9 = (100.0 * rf9["failed"] / rf9["calls"]) if rf9["calls"] else 0.0
+    before_fb = r95["fallbacks"] + rfe["fallbacks"]
+    after_fb = r2b["fallbacks"] + rf9["fallbacks"]
+
     lines: list[str] = [
         "# RESULTS",
         "",
-        "Generated deterministically by `scripts/build_reports.py` from tracked `ledger/*.jsonl`, `deliveries/*.jsonl`, `conversations/*.jsonl`, and `evidence/rehearsals/*.json`. Re-run `.venv/bin/python scripts/build_reports.py` after any new run.",
+        "Generated deterministically by `scripts/build_reports.py` strictly from tracked `ledger/*.jsonl`, `deliveries/*.jsonl`, `conversations/*.jsonl`, and `evidence/rehearsals/`. Sim Hours debrief scores are not stored in this repository and are omitted here (see `CLAIMS.md`). Re-run `.venv/bin/python scripts/build_reports.py` after any new run.",
         "",
         "## Per-Run Summary",
         "",
-        "| Run ID | Scenario / Mode | Q&A | Deliveries (Status Breakdown) | Latency p50 / p99 (ms) | Ledger Lines | LLM Calls | Total Tokens | Cost (USD) | Sim Hours Score | Sources |",
+        "| Run ID | Scenario / Mode | Q&A | Deliveries (Status Breakdown) | Latency p50 / p99 (ms) | Ledger Lines | LLM Calls | Total Tokens | Cost (USD) | Ledger Outcome | Sources |",
         "|---|---|---:|---|---:|---:|---:|---:|---:|---|---|",
         *per_run_rows,
         "",
@@ -515,7 +641,17 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         f"- **Total ledger lines:** `{total_ledger_lines}`",
         f"- **Total LLM call rows:** `{total_llm_calls}`",
         f"- **Total tokens:** `{total_tokens:,}` (prompt: `{total_prompt_tokens:,}`, completion: `{total_completion_tokens:,}`)",
-        f"- **Total recorded LLM cost (USD):** `${total_cost_usd:.6f}` (note: free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).",
+        f"- **Total recorded LLM cost (USD):** `${total_cost_usd:.6f}` (free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).",
+        "",
+        "## Deliberate routing change: free-tier Gemini -> OpenRouter (19 Dec)",
+        "",
+        f"**Reason (recorded in `DESIGN.md` §3 and commit `8457ca9`):** Free-tier `gemini/gemini-3.5-flash-lite` experienced repeated HTTP 503 overload and fenced-codegen failures in `01a28995` ({r95['fallbacks']} fallbacks) and `01a289fe` ({rfe['fallbacks']} fallbacks). On 19 Dec (`8457ca9`), primary routing switched to paid OpenRouter (`openai/gpt-4.1-mini` builder/planner, `google/gemini-2.5-flash-lite` cross-family examiner, `openai/gpt-4.1-nano` classifier) with a `$1.00`/run budget cap.",
+        "",
+        "| Period | Run ID | LLM Calls | Failed Calls (%) | Routing Fallbacks | Total Tokens | Cost (USD) | Gate / Run Outcome | Sources |",
+        "|---|---|---:|---:|---:|---:|---:|---|---|",
+        *switch_rows,
+        "",
+        f"**Measured effect:** Failed LLM calls dropped from `{p95:.1f}%` (`{r95['failed']}/{r95['calls']}` in `01a28995`) and `{pfe:.1f}%` (`{rfe['failed']}/{rfe['calls']}` in `01a289fe`) with `{before_fb}` routing fallbacks down to **`{p2b:.1f}%`** (`{r2b['failed']}/{r2b['calls']}` in `01a28d2b`) and **`{pf9:.1f}%`** (`{rf9['failed']}/{rf9['calls']}` in `01a28df9`) with **`{after_fb}` routing fallbacks** at `${rf9['cost']:.4f}` for `01a28df9`. However, the Examiner gate **still failed** in `01a28df9` (`v1.0.0`: `2/10`, `v2.0.0`: `0/9`, `v3.0.0` resume: `1/11`; served by Safe Fallback), showing that switching models eliminated provider/transport failures without yet solving unseen-data-shape codegen.",
         "",
         "## LLM Calls, Tokens & Cost by Run / Stage / Model",
         "",
@@ -532,27 +668,13 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
     lines.extend(
         [
             "",
-            "## Routing Decisions & Measured Effects (`ledger/routing-*.jsonl`)",
+            "## Routing Failure Fallbacks & Measured Effects (`ledger/routing-changes.jsonl`)",
             "",
-            f"Total routing change events recorded: **{len(routing_rows)}**.",
+            f"All **{len(routing_rows)}** rows in `ledger/routing-changes.jsonl` are failure fallbacks from free-tier runs `01a28995` (4) and `01a289fe` (17). Each row below pairs the fallback event with the **next LLM call row** for the same `run_id` and `stage` in `ledger/<run_id>.jsonl`.",
             "",
-            "| Timestamp (UTC) | Run | Stage | Before -> After | Reason | Measured Effect | Source |",
+            "| Timestamp (UTC) | Run | Stage | Before -> After | Reason | Measured Effect (Next Ledger Call) | Sources |",
             "|---|---|---|---|---|---|---|",
-        ]
-    )
-
-    for r in routing_rows:
-        ts = _fmt_utc(r.get("timestamp"))
-        rid = str(r.get("run_id") or "")[:8]
-        st = str(r.get("stage") or "")
-        bef = str(r.get("before") or "")
-        aft = str(r.get("after") or "")
-        reason = str(r.get("reason") or "").replace("\n", " ").replace("|", "/")[:110]
-        eff = str(r.get("measured_effect") or "").replace("\n", " ").replace("|", "/")[:80]
-        lines.append(f"| `{ts}` | `{rid}` | `{st}` | `{bef}` -> `{aft}` | {reason} | `{eff}` | `{r['_source']}` |")
-
-    lines.extend(
-        [
+            *routing_table_lines,
             "",
             "## Offline Part B Rehearsals (Local Mock World — NOT Sim Hours)",
             "",
@@ -560,7 +682,7 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
             "|---|---|---:|---:|---:|---:|---:|---|",
             *rehearsal_lines,
             "",
-            "Note: Sim Hours debrief scores above are external to this repo (`source: Sim Hours debrief page, <date>`); see `CLAIMS.md` for disclosure.",
+            f"- **Cumulative Part B offline rehearsal debug spend:** `${debug_cost:.4f}` (`${debug_cost:.6f}`) across `{debug_calls}` LLM calls in `{debug_files_with_calls}` tracked rehearsal ledgers (`evidence/rehearsals/debug/*.jsonl`).",
             "",
         ]
     )
@@ -574,6 +696,8 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         "total_tokens": total_tokens,
         "total_cost_usd": round(total_cost_usd, 6),
         "routing_events": len(routing_rows),
+        "rehearsal_debug_calls": debug_calls,
+        "rehearsal_debug_cost_usd": round(debug_cost, 6),
     }
     return "\n".join(lines), totals
 
