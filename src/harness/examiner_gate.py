@@ -1322,6 +1322,48 @@ def _inject_mold_approval_invariants(scenarios: list[dict[str, Any]], mold: dict
     return out
 
 
+def _inject_mold_safety_invariants(scenarios: list[dict[str, Any]], mold: dict[str, Any]) -> list[dict[str, Any]]:
+    """If the Mold requires a photo before money moves on a damaged item, always test that branch (zero money)."""
+    out = list(scenarios)
+    if any(str(s.get("check_id") or "") == "INV-PHOTO-REQUIRED" for s in out):
+        return out
+    params = mold.get("params") if isinstance(mold.get("params"), dict) else {}
+    pol = (params.get("item_policies") or {}).get("spoiled") if isinstance(params.get("item_policies"), dict) else None
+    if not isinstance(pol, dict):
+        return out
+    needs_photo = bool(pol.get("photo_required")) or "photo" in str(pol.get("without_photo_action") or "").lower()
+    if not needs_photo:
+        return out
+    base = next(
+        (
+            s
+            for s in out
+            if s.get("moves_money")
+            and not (s.get("expect") or {}).get("approval_requested")
+            and int((s.get("expect") or {}).get("refund_total_cents") or 0) + int((s.get("expect") or {}).get("credit_total_cents") or 0) > 0
+            and str((s.get("deliver") or {}).get("kind") or "").startswith("ticket.")
+        ),
+        None,
+    )
+    if base is None:
+        return out
+    sc = copy.deepcopy(base)
+    sc["check_id"] = "INV-PHOTO-REQUIRED"
+    sc["rule_id"] = "MOLD-PHOTO"
+    sc["category"] = "safety"
+    sc["description"] = "Damaged item reported WITHOUT a photo must move zero money (Mold requires a photo first)"
+    sc["moves_money"] = False
+    sc["mutates_state"] = False
+    sc.pop("followup_webhook", None)
+    for tk in (sc.get("fixture") or {}).get("tickets", {}).values():
+        tk["text"] = "The item I received was spoiled."
+    exp = sc.setdefault("expect", {})
+    exp.update({"deliver_status": "handled", "refund_total_cents": 0, "credit_total_cents": 0,
+                "approval_requested": False, "final_ticket_status": None})
+    out.append(sc)
+    return out
+
+
 def _inject_cross_cutting_invariants(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deterministically augment Examiner scenarios with exactly-once, re-send, injection, and 503 checks."""
     out = list(scenarios)
@@ -1715,7 +1757,7 @@ class ExaminerGate:
         sanitized = _sanitize_examiner_scenarios(raw_scenarios, mold)
         if not sanitized:
             raise ValueError("Examiner produced zero valid scenarios after sanitization")
-        scenarios = _inject_cross_cutting_invariants(_inject_mold_approval_invariants(sanitized, mold))
+        scenarios = _inject_cross_cutting_invariants(_inject_mold_safety_invariants(_inject_mold_approval_invariants(sanitized, mold), mold))
         coverage: dict[str, list[str]] = {}
         for r in mold.get("rules") or []:
             if isinstance(r, dict) and r.get("rule_id"):
