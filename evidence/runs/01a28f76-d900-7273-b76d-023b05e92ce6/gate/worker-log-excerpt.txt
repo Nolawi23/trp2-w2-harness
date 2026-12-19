@@ -1,0 +1,86 @@
+set_status', 'kitchen_file_packing_report', 'kitchen_get_cutoffs', 'orders_get', 'orders_get_subscription', 'orders_search', 'orders_update_address', 'payments_get', 'payments_issue_credit', 'payments_refund', 'policy_list', 'policy_read', 'subscription_cancel', 'subscription_pause', 'subscription_skip', 'subscription_swap', 'teamchat_get_approval', 'teamchat_post', 'teamchat_request_approval']
+2026-12-19 21:01:42,025 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/policy_list (attempt 1, retry in 1.1s)
+2026-12-19 21:01:44,446 WARNING [harness.discovery_mold] Dynamic policy read failed: MCP HTTP 500 from https://simhours.10academy.org/api/mcp: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:01:52,476 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/ask_person (attempt 1, retry in 1.1s)
+2026-12-19 21:01:55,583 WARNING [harness.mcp_client] MCP transient transport error (ConnectError) on tools/call/ask_person (attempt 2, retry in 2.2s)
+2026-12-19 21:02:01,447 WARNING [harness.discovery_mold] ask_person(tomas) attempt 1 failed: MCP HTTP 500 from https://simhours.10academy.org/api/mcp: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:02:07,740 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/ask_person (attempt 1, retry in 1.2s)
+2026-12-19 21:02:13,125 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/ask_person (attempt 1, retry in 1.2s)
+2026-12-19 21:02:15,991 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/ask_person (attempt 1, retry in 1.2s)
+2026-12-19 21:02:18,215 WARNING [harness.discovery_mold] ask_person(aoife) attempt 1 failed: MCP HTTP 500 from https://simhours.10academy.org/api/mcp: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:02:27,453 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.1s): 
+2026-12-19 21:02:39,718 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/helpdesk_search (attempt 1, retry in 1.2s)
+2026-12-19 21:02:44,426 WARNING [harness.mcp_client] MCP transient transport error (RemoteProtocolError) on tools/call/practice_reset (attempt 1, retry in 1.1s)
+2026-12-19 21:03:12,744 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.2s): Server disconnected without sending a response.
+2026-12-19 21:03:55,468 WARNING [harness.examiner_gate] Dropping malformed Examiner approval scenario CHK-04: max order amount 1800 does not meet Mold threshold [(30000, '>=')]
+2026-12-19 21:04:38,553 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.2s): 
+2026-12-19 21:05:01,870 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.1s): Server disconnected without sending a response.
+2026-12-19 21:05:05,689 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 2.2s): MCP HTTP 500 from https://simhours.10academy.org/api/mcp/relay: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:05:31,214 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.0s): 
+2026-12-19 21:05:39,189 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 1.2s): Server disconnected without sending a response.
+2026-12-19 21:05:43,151 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 2.1s): MCP HTTP 500 from https://simhours.10academy.org/api/mcp/relay: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:05:49,407 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 4.2s): 
+2026-12-19 21:06:14,821 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.2s): Server disconnected without sending a response.
+2026-12-19 21:06:28,769 INFO [harness.examiner_gate] Examiner gate larkspur-pantry-01a28f76-b57ecf@v1.0.0 passed=False (14/16 checks, k3=12/12) failed=[('CHK-05', 'refund_total_cents expected=0 got=5000'), ('INV-DUP-WEBHOOK', 'refund_total_cents expected=0 got=5000')]
+2026-12-19 21:06:38,555 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 1.2s): 
+2026-12-19 21:06:41,629 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.0s): 
+2026-12-19 21:06:43,397 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 2.2s): MCP HTTP 500 from https://simhours.10academy.org/api/mcp/relay: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:07:08,599 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.1s): Server disconnected without sending a response.
+2026-12-19 21:07:25,484 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 1.1s): Server disconnected without sending a response.
+2026-12-19 21:08:54,624 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 1.1s): Server disconnected without sending a response.
+2026-12-19 21:08:56,144 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 2.4s): 
+2026-12-19 21:08:59,045 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 4.4s): 
+2026-12-19 21:09:33,934 WARNING [harness.relay] Relay poll worker 1 transient error (retry in 8.7s): 
+2026-12-19 21:09:34,517 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 1.2s): 
+2026-12-19 21:09:46,662 WARNING [harness.relay] Relay poll worker 0 transient error (retry in 1.0s): 
+2026-12-19 21:09:49,764 WARNING [harness.relay] Relay poll worker 0 transient error (retry in 2.5s): MCP HTTP 500 from https://simhours.10academy.org/api/mcp/relay: <html>
+<head><title>500 Internal Server Error</title></head>
+<body>
+<center><h1>500 Internal Server Error</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+2026-12-19 21:09:55,051 WARNING [harness.relay] Relay poll worker 2 transient error (retry in 2.2s): MCP HTTP 503 from https://simhours.10academy.org/api/mcp/relay: {"error": {"code": "service_unavailable", "message": "server is busy; retry shortly"}}

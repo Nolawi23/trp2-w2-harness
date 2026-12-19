@@ -40,6 +40,7 @@ RUN_LABELS: dict[str, str] = {
     "01a28eda-cfad-71e6-9eee-5bf3c11e930d": "Larkspur Pantry Run 5 (graded, github publish)",
     "01a28f1c-2ea4-7534-ab92-3a56c28a0465": "Larkspur Pantry Run 6 (graded, github publish)",
     "01a28f66-402c-70a0-8f32-edcf43ad5bbc": "Larkspur Pantry Run 7 (graded, live mutation gate)",
+    "01a28f76-d900-7273-b76d-023b05e92ce6": "Larkspur Pantry Run 8 (graded, stopped early — gate false block)",
 }
 
 
@@ -449,9 +450,12 @@ def build_results_md(exclude_prefixes: tuple[str, ...] = ()) -> tuple[str, dict[
     routing_by_run: Counter[str] = Counter()
     for rf in sorted(LEDGER_DIR.glob("routing-*.jsonl")):
         for r in _read_jsonl(rf):
+            rid_r = str(r.get("run_id") or "")
+            if exclude_prefixes and any(rid_r.startswith(p) for p in exclude_prefixes):
+                continue
             r["_source"] = f"ledger/{rf.name}"
             routing_rows.append(r)
-            routing_by_run[str(r.get("run_id") or "")] += 1
+            routing_by_run[rid_r] += 1
 
     for lp in run_ledgers:
         run_id = lp.stem
@@ -599,6 +603,7 @@ def build_results_md(exclude_prefixes: tuple[str, ...] = ()) -> tuple[str, dict[
         ("After (OpenRouter, Run 5)", "01a28eda-cfad-71e6-9eee-5bf3c11e930d"),
         ("After (OpenRouter, Run 6)", "01a28f1c-2ea4-7534-ab92-3a56c28a0465"),
         ("After (OpenRouter, Run 7)", "01a28f66-402c-70a0-8f32-edcf43ad5bbc"),
+        ("After (OpenRouter, Run 8)", "01a28f76-d900-7273-b76d-023b05e92ce6"),
     ]
     switch_rows: list[str] = []
     for period, rid in switch_specs:
@@ -692,12 +697,13 @@ def build_results_md(exclude_prefixes: tuple[str, ...] = ()) -> tuple[str, dict[
             f"| `{rid8}` | `{st}` | `{pmod}` | {agg['calls']} ({agg['ok']}/{agg['failed']}) | {agg['prompt']:,} | {agg['completion']:,} | {agg['total']:,} | ${agg['cost']:.6f} | `ledger/{full_lp}` |"
         )
 
+    routing_breakdown = ", ".join(f"`{rid[:8]}` ({cnt})" for rid, cnt in sorted(routing_by_run.items()))
     lines.extend(
         [
             "",
             "## Routing Failure Fallbacks & Measured Effects (`ledger/routing-changes.jsonl`)",
             "",
-            f"All **{len(routing_rows)}** rows in `ledger/routing-changes.jsonl` are failure fallbacks from free-tier runs `01a28995` (4) and `01a289fe` (17). Each row below pairs the fallback event with the **next LLM call row** for the same `run_id` and `stage` in `ledger/<run_id>.jsonl`.",
+            f"All **{len(routing_rows)}** rows in `ledger/routing-changes.jsonl` are failure fallbacks across {routing_breakdown}. Each row below pairs the fallback event with the **next LLM call row** for the same `run_id` and `stage` in `ledger/<run_id>.jsonl`.",
             "",
             "| Timestamp (UTC) | Run | Stage | Before -> After | Reason | Measured Effect (Next Ledger Call) | Sources |",
             "|---|---|---|---|---|---|---|",

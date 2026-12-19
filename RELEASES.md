@@ -39,6 +39,6 @@ Generated deterministically by `scripts/build_reports.py` from tracked `ledger/*
 
 ## Friday-Product Timestamp Audit (`2026-12-18T06:00:00Z` Cutoff)
 
-- Checked **49** Friday-product (`Larkspur Pantry`) product-repo commits across `evidence/runs/*/repo/git-log.txt`.
+- Checked **53** Friday-product (`Larkspur Pantry`) product-repo commits across `evidence/runs/*/repo/git-log.txt`.
 - Earliest Larkspur commit: `2026-12-18T16:32:50Z` (`6d653bbd6040` in `evidence/runs/01a289fe-22a4-775a-b99c-b9550b068e5a/repo/git-log.txt`).
 - **PASS — 0 Friday-product commits dated before `2026-12-18T06:00:00Z`.**

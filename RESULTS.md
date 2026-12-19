@@ -21,14 +21,15 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | `01a28eda` | Larkspur Pantry Run 5 (graded, github publish) | 10 | 311 (handled:311) | 715.0 / 38577.1 | 365 | 20 | 236,873 | $0.1766 | gate v1.0.0:12/17, v2.0.0:1/16; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `deliveries/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `conversations/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
 | `01a28f1c` | Larkspur Pantry Run 6 (graded, github publish) | 10 | 311 (deferred:4, handled:307) | 3305.0 / 39949.9 | 382 | 20 | 244,418 | $0.1825 | gate v1.0.0:18/19, v2.0.0:1/15; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `deliveries/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `conversations/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
 | `01a28f66` | Larkspur Pantry Run 7 (graded, live mutation gate) | 10 | 96 (deferred:6, handled:90) | 3272.5 / 44547.9 | 126 | 5 | 57,822 | $0.0417 | gate v1.0.0:14/14 (mut 3/4); safe fallback (v1.0.0) | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `deliveries/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `conversations/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f76` | Larkspur Pantry Run 8 (graded, stopped early — gate false block) | 10 | 0 (0) | N/A / N/A | 24 | 12 | 127,928 | $0.0980 | gate v1.0.0:14/16 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl`, `conversations/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
 
 ### Aggregate Ledger Totals (Direct Sum Across All Run Ledgers)
 
-- **Run ledger files summed:** `15` files (`ledger/<run_id>.jsonl`, excluding `builder-access-*.jsonl` and `routing-*.jsonl`).
-- **Total ledger lines:** `2193`
-- **Total LLM call rows:** `158`
-- **Total tokens:** `1,434,423` (prompt: `854,284`, completion: `580,139`)
-- **Total recorded LLM cost (USD):** `$0.728654` (free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).
+- **Run ledger files summed:** `16` files (`ledger/<run_id>.jsonl`, excluding `builder-access-*.jsonl` and `routing-*.jsonl`).
+- **Total ledger lines:** `2217`
+- **Total LLM call rows:** `170`
+- **Total tokens:** `1,562,351` (prompt: `927,342`, completion: `635,009`)
+- **Total recorded LLM cost (USD):** `$0.826703` (free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).
 
 ## Deliberate routing change: free-tier Gemini -> OpenRouter (19 Dec)
 
@@ -45,6 +46,7 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | After (OpenRouter, Run 5) | `01a28eda` | 20 | 0 (0.0%) | 0 | 236,873 | $0.1766 | gate v1.0.0:12/17, v2.0.0:1/16; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `ledger/routing-changes.jsonl` |
 | After (OpenRouter, Run 6) | `01a28f1c` | 20 | 0 (0.0%) | 0 | 244,418 | $0.1825 | gate v1.0.0:18/19, v2.0.0:1/15; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `ledger/routing-changes.jsonl` |
 | After (OpenRouter, Run 7) | `01a28f66` | 5 | 0 (0.0%) | 0 | 57,822 | $0.0417 | gate v1.0.0:14/14 (mut 3/4); safe fallback (v1.0.0) | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, Run 8) | `01a28f76` | 12 | 1 (8.3%) | 1 | 127,928 | $0.0980 | gate v1.0.0:14/16 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl`, `ledger/routing-changes.jsonl` |
 
 **Measured effect:** Failed LLM calls dropped from `4.5%` (`1/22` in `01a28995`) and `44.4%` (`16/36` in `01a289fe`) with `21` routing fallbacks down to **`0.0%`** (`0/1` in `01a28d2b`) and **`0.0%`** (`0/19` in `01a28df9`) with **`0` routing fallbacks** at `$0.0871` for `01a28df9`. However, the Examiner gate **still failed** in `01a28df9` (`v1.0.0`: `2/10`, `v2.0.0`: `0/9`, `v3.0.0` resume: `1/11`; served by Safe Fallback), showing that switching models eliminated provider/transport failures without yet solving unseen-data-shape codegen.
 
@@ -210,10 +212,22 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | `01a28f66` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,436 | 4,673 | 11,109 | $0.010051 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
 | `01a28f66` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,729 | 9,358 | 17,087 | $0.004516 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
 | `01a28f66` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,370 | 3,306 | 8,676 | $0.007438 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f76` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,072 | 4,894 | 9,966 | $0.009859 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `build_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,531 | 4,600 | 11,131 | $0.009396 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,480 | 4,608 | 11,088 | $0.009965 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,409 | 9,617 | 17,026 | $0.004588 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,238 | 2,954 | 8,192 | $0.006822 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r1_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,188 | 4,678 | 12,866 | $0.010184 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r1_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,477 | 4,664 | 11,141 | $0.010053 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r1_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (0/1) | 0 | 0 | 0 | $0.000000 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r1_v1.0.0_unitfix2` | `openrouter/qwen/qwen3-coder` | 1 (1/0) | 6,504 | 4,709 | 11,213 | $0.006660 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r2_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,188 | 4,716 | 12,904 | $0.010245 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r2_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,493 | 4,829 | 11,322 | $0.010324 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
+| `01a28f76` | `repair_r2_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,478 | 4,601 | 11,079 | $0.009953 | `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
 
 ## Routing Failure Fallbacks & Measured Effects (`ledger/routing-changes.jsonl`)
 
-All **21** rows in `ledger/routing-changes.jsonl` are failure fallbacks from free-tier runs `01a28995` (4) and `01a289fe` (17). Each row below pairs the fallback event with the **next LLM call row** for the same `run_id` and `stage` in `ledger/<run_id>.jsonl`.
+All **22** rows in `ledger/routing-changes.jsonl` are failure fallbacks across `01a28995` (4), `01a289fe` (17), `01a28f76` (1). Each row below pairs the fallback event with the **next LLM call row** for the same `run_id` and `stage` in `ledger/<run_id>.jsonl`.
 
 | Timestamp (UTC) | Run | Stage | Before -> After | Reason | Measured Effect (Next Ledger Call) | Sources |
 |---|---|---|---|---|---|---|
@@ -238,6 +252,7 @@ All **21** rows in `ledger/routing-changes.jsonl` are failure fallbacks from fre
 | `2026-12-18T17:00:59Z` | `01a289fe` | `repair_r2_v2.0.0_unitfix1` | `gemini/gemini-flash-lite-latest` -> `gemini/gemini-3-flash-preview` | Builder fenced-codegen fallback after: [gemini/gemini-flash-lite-latest] HTTP 503: {   "error": {    | next call `failed` (duration_ms=37965, tokens=0) | `ledger/routing-changes.jsonl`, `ledger/01a289fe-22a4-775a-b99c-b9550b068e5a.jsonl` |
 | `2026-12-18T17:01:37Z` | `01a289fe` | `repair_r2_v2.0.0_unitfix1` | `gemini/gemini-3-flash-preview` -> `groq/openai/gpt-oss-120b` | Builder fenced-codegen fallback after: [gemini/gemini-3-flash-preview] HTTP 429: {   "error": {      | next call `ok` (duration_ms=7139, tokens=5,707) | `ledger/routing-changes.jsonl`, `ledger/01a289fe-22a4-775a-b99c-b9550b068e5a.jsonl` |
 | `2026-12-18T17:02:15Z` | `01a289fe` | `repair_r3_v2.0.0_patch` | `gemini/gemini-3.5-flash-lite` -> `gemini/gemini-3.1-flash-lite` | Builder fenced-codegen fallback after: [gemini/gemini-3.5-flash-lite] HTTP 503: {   "error": {     " | next call `ok` (duration_ms=9178, tokens=12,546) | `ledger/routing-changes.jsonl`, `ledger/01a289fe-22a4-775a-b99c-b9550b068e5a.jsonl` |
+| `2026-12-19T18:10:21Z` | `01a28f76` | `repair_r1_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` -> `openrouter/qwen/qwen3-coder` | Builder fenced-codegen fallback after: [openrouter/openai/gpt-4.1-mini] Wall/read timeout after 125. | next call `ok` (duration_ms=53062, tokens=11,213) | `ledger/routing-changes.jsonl`, `ledger/01a28f76-d900-7273-b76d-023b05e92ce6.jsonl` |
 
 ## Offline Part B Rehearsals (Local Mock World — NOT Sim Hours)
 

@@ -1,0 +1,4 @@
+0717ca3b7f28b4003a823185cd7301e8f816d407|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T21:14:03+03:00|fix(v1.0.0): repair round 2 Refs #1 (run:01a28f76-d900-7273-b76d-023b05e92ce6)
+f2ca6881158d60a7891afee523208521790ff6b8|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T21:11:15+03:00|fix(v1.0.0): repair round 1 Refs #1 (run:01a28f76-d900-7273-b76d-023b05e92ce6)
+be06976988444a2011a49786d65f34b9213a84d2|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T21:06:26+03:00|feat(v1.0.0): implement domain app from mold Refs #1 (run:01a28f76-d900-7273-b76d-023b05e92ce6)
+de714cb0002a6b83547c34cb79a8cdb1993d9583|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T21:03:32+03:00|scaffold(v1.0.0): write mold and pristine SDK Refs #1 (run:01a28f76-d900-7273-b76d-023b05e92ce6)

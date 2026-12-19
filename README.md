@@ -36,7 +36,7 @@ python3.11 -m venv .venv
 
 ### 4. Tests & Report Generation
 ```bash
-# Full automated test suite (122 passed on partb)
+# Full automated test suite (124 passed on partb)
 .venv/bin/python -m pytest -q
 
 # Regenerate RELEASES.md and RESULTS.md directly from ledger/, deliveries/, conversations/, evidence/
@@ -83,4 +83,4 @@ Defined in `src/harness/config.py` and `src/harness/llm_gateway.py` (and mirrore
 ## Reused-Code Credits & Authorship
 
 - **Third-party libraries (`pyproject.toml`):** `httpx`, `pyyaml`, `pytest`, `pytest-asyncio`, and Python 3.11 standard library (`asyncio`, `sqlite3`, `zoneinfo`, `http.server`). No external agent framework or copied reference harness was used.
-- **Authorship: see `CLAIMS.md`.** Git history (`git shortlog -sn --all` at `dbad996`) shows `40` commits under `Nolawi23`; most source code, tests, scripts, and documentation were drafted by AI coding agents (Gemini/G2 in Antigravity and Claude Code) under Nolawi's direction, architecture decisions, review, and live run execution.
+- **Authorship: see `CLAIMS.md`.** Git history (`git shortlog -sn --all` at `8eb2063`) shows `42` commits under `Nolawi23`; most source code, tests, scripts, and documentation were drafted by AI coding agents (Gemini/G2 in Antigravity and Claude Code) under Nolawi's direction, architecture decisions, review, and live run execution.
