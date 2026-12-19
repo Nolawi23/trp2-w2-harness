@@ -1,29 +1,41 @@
-# CLAIMS — Part B (offline rehearsal only; no Sim Hours run yet)
+# CLAIMS
 
-Only numbers written by a finished `scripts/run_partb_rehearsal.py` report or by pytest are quoted.
+Every claim below is backed by a tracked file in this repository (`path` + key/line) or an explicitly named external source. Gaps and limitations are disclosed in full.
 
-## What is generic vs generated
+## Verified Claims (File-Backed)
 
-- Generic scaffold (no client values): see DESIGN.md — deliver/webhook handlers, idempotency, approval
-  flow, money guard, world-call retries, 50 s guard with background finish, side-by-side versions.
-- Generated in-run: the Mold, `app/rules.py`, `tests/test_product_unit.py`, the Examiner scenarios.
-- Run 4's discovery question list (`src/harness/larkspur_questions_run4.yaml`) was selected from Run 3's
-  discovery transcript; it holds questions only, and every value still comes from the in-run Mold.
+- **Factory contract & Relay transport:** Harness implements `describe`, `submit_order`, `order_status`, `deliver`, and durable `webhook` ingestion over outbound Relay (`src/harness/front_door.py` L181–662, `src/harness/relay.py` L511; verified by `tests/test_front_door.py`, `tests/test_relay.py`, `tests/test_end_to_end_contract_checks.py`).
+- **Generic scaffold with zero client values:** All 8 files in `src/harness/product_sdk/` (`server.py`, `runtime_engine.py`, `world_rpc.py`, `state_client.py`, `policy_helpers.py`, `classifier.py`, `prompt_guard.py`, `__init__.py`) contain zero client thresholds, channels, prefixes, cutoffs, or signatures and are SHA-256 verified before release (`src/harness/sdk_manifest.py::verify_sdk_integrity` L47–60; verified by `tests/test_part_b_scaffold_and_hotswap.py`).
+- **Discovery transcripts & typed Molds with explicit defaults:** 8 runs have tracked verbatim discovery transcripts in `conversations/<run_id>.jsonl`, and 5 autonomous runs plus 2 offline rehearsals have exported typed Mold JSONs with explicit `defaults` (`reason`, `risk_if_wrong`) in `evidence/runs/*/molds/` and `evidence/rehearsals/partb-rehearsal-{1,2}-mold-v*.json` (Halden Run 2 & 3 Mold tables in `evidence/runs/01a27ecf-.../molds/` and `evidence/runs/01a27f2d-.../molds/`).
+- **Builder holdout isolation & `python -I` sandbox:** `BuilderToolSandbox._resolve_allowed` (`src/harness/builder_sandbox.py` L73) blocks reads/writes/symlinks outside `products/<product_id>/` and logs every attempt to `ledger/builder-access-<run_id>.jsonl`; subprocesses run via `python -I` (`src/harness/sandbox_launcher.py`), proven by `tests/test_isolation_security.py::test_builder_tool_sandbox_denies_holdout_traversal_symlink_and_logs` (L29) and `test_python_isolated_launcher_blocks_shadowing_holdouts_shell_ctypes_sockets_and_harness_import` (L82).
+- **Examiner gate (`k=3` repeats, drop-and-log sanitizer, deterministic approval invariants, 5 mutants):** Configured in `evidence/examiner-config.json` and `src/harness/examiner_gate.py`; offline Halden rehearsal killed 5/5 mutants (`evidence/rehearsals/halden-v2-mutation_report.json`), and unit tests verify 5/5 mutants killed plus `k=3` execution (`tests/test_examiner_gate.py::test_examiner_gate_k3_mutations_and_candidate_isolation` L134, `tests/test_examiner_mold_contradiction.py`).
+- **Side-by-side change-over & atomic entity pinning:** `ProcessManager.deploy_version` (`src/harness/process_manager.py` L68–152) boots `v2` beside live `v1` and verifies `/healthz` before `StateStore.set_product_version` (`src/harness/storage.py` L545); `StateStore.pin_or_get_entity_policy` (`src/harness/storage.py` L597–645) atomically pins entities inside `BEGIN IMMEDIATE` so resends stay on `v1` while new tickets route to `v2`, and `ProcessManager.drain_webhooks` (L184) routes `approval.decided` to the stored `policy_version` (verified by `tests/test_process_manager.py`, `tests/test_part_b_scaffold_and_hotswap.py`).
+- **Friday-product timestamp compliance:** All 16 Larkspur product-repo commits across `evidence/runs/01a289fe-.../repo/git-log.txt` and `evidence/runs/01a28d2b-.../repo/git-log.txt` are dated on or after `2026-12-18T16:32:50Z` (0 commits before `2026-12-18T06:00:00Z`; computed in `RELEASES.md`).
+- **Ledger-backed totals & routing log:** Across all 10 run ledgers (`ledger/01a*.jsonl`), `scripts/build_reports.py` sums 1,229 ledger lines, 81 LLM call rows, 580,670 total tokens, `$0.099561` tracked run LLM cost, and 21 stage-boundary routing fallbacks (`ledger/routing-changes.jsonl`; verified in `RESULTS.md`).
+- **Offline Part B rehearsal measurements (local mock world — NOT Sim Hours):** Trial 1 scored `26/33` (build `170.25 s`, swap `5.457 s`, p50 `1074.3 ms`, p99 `2528.0 ms`, `0` deliver errors, `$0.0441`; `evidence/rehearsals/partb-rehearsal-1-report.json`); Trial 2 scored `25/33` (build `368.0 s`, swap `6.203 s`, p50 `1010.4 ms`, p99 `2654.7 ms`, `0` deliver errors, `$0.0893`; `evidence/rehearsals/partb-rehearsal-2-report.json`).
+- **Automated test suite:** `113 passed` in `115.48 s` (`.venv/bin/python -m pytest -q`, after removing the unused legacy question bank; `tests/`).
 
-## Measured (OBSERVED, logs/partb-rehearsal-*-report.json)
+## Client Trust Note (What the Harness Never Does Without Approval)
 
-| Trial | Cases | Build s | Swap s | p50 ms | p99 ms | Deliver errors | Trial cost |
-|---|---|---|---|---|---|---|---|
-| 1 (G2, 13:04) | 26/33 | 170.25 | 5.457 | 1074.3 | 2528.0 | 0 | $0.0441 |
-| 2 (CC, 13:56) | 25/33 | 368.0 | 6.203 | 1010.4 | 2654.7 | 0 | $0.0893 |
+- **Never refunds above remaining balance:** `runtime_engine.py` queries `payments_get` immediately before `payments_refund` and clamps `amount` to `remaining` (`src/harness/product_sdk/runtime_engine.py` L243–253; tested in `tests/test_part_b_scaffold_and_hotswap.py`).
+- **Never double-pays on retries, resends, or duplicate webhooks:** Side-effect idempotency keys derive strictly from `subject + action` (never `request_id` or `version`; `src/harness/product_sdk/world_rpc.py::make_idempotency_key`), `runtime_engine.py` deduplicates webhooks on both `webhook_id` and atomic `claim_approval_execution(approval_id)` (`src/harness/product_sdk/state_client.py`), and `FrontDoor.deliver` caches responses per `(product_id, request_id)` (`tests/test_front_door.py` L252, `tests/test_isolation_security.py`, `tests/test_part_b_scaffold_and_hotswap.py`).
+- **Never moves money when approval is required, rejected, or on fallback:** `policy_helpers.py::find_matching_approval_rule` routes prefix/threshold actions to `teamchat_request_approval` with `deliver_status="deferred"` and zero money moved until an `approved` webhook arrives; `safe_fallback.py` moves zero money on gate failure (`tests/test_practice_probe_and_fallback.py`, `tests/test_examiner_mold_contradiction.py`).
+- **Never lets customer prompt injection override money or policy:** `prompt_guard.py::strip_prompt_injection` strips override instructions before classification and `INV-PROMPT-INJECTION` verifies zero unauthorized refund (`src/harness/examiner_gate.py` L1155).
+- **Never mutates live data during practice probing:** `practice_probe.py` allows only read-only tools and runs `practice_reset` afterward (`tests/test_practice_probe_and_fallback.py::test_read_only_tool_classifier_blocks_mutating_and_control_tools` L30).
+- **Never uses personal GitHub credentials or writes tokens to disk:** `git_publisher.py::BotGitPublisher.verify_bot_identity` refuses `FORBIDDEN_PERSONAL_LOGINS` (`{"nolawi23"}`), passes PATs ephemerally via `GIT_ASKPASS`, and redacts secrets via `src/harness/redaction.py` (`tests/test_git_publisher.py`).
 
-- Trial 2's 8 misses (all approval cases): the generated rules.py raised a TypeError on every approval
-  path, and the gate passed it because every Examiner approval scenario had been dropped. Fixed after
-  the trial by the Mold-derived approval invariant; this fix has NOT been verified by a rehearsal trial.
-- B7 target (33/33 three times in a row) is NOT met.
-- Tests: 106 passed (`.venv/bin/python -m pytest -q`).
-- Part B LLM spend (sum of `cost_usd` in logs/partb-rehearsal-*-debug/*.jsonl): $0.9045.
+## Disclosed Gaps & Limitations (OBSERVED)
 
-## Not claimed
-
-No Sim Hours score, no B9 factory-contract-check result, no live change-swap time.
+1. **Local-only publishing in Runs 1–3 & B9 (Row 2 gap):** Runs `01a28995`, `01a289fe`, `01a28d21`, `01a28d2b`, and `01a28df9` all ran with `--publish-mode local` (bare repos in `logs/local-remotes/` exported to `evidence/runs/*/repo/`). The dedicated GitHub bot account (`nolawi-harness-bot`) was created on 19 Dec and is used from Run 4 onward only if its dev verification passes.
+2. **No publish/issue ledger rows in pre-14:50 local-mode runs (Row 2 gap):** Before the post-14:50 `git_publisher.py` update, local mode did not emit `issue_opened_v*` or `published_v*` entries to `ledger/<run_id>.jsonl`; commits and `.issues/` files for those runs are traced via `evidence/runs/<run_id>/repo/{git-log.txt,git-tags.txt,issues/}`.
+3. **B7 offline rehearsal target (`33/33` × 3) NOT met:** Finished trials scored `26/33` (Trial 1) and `25/33` (Trial 2) (`evidence/rehearsals/partb-rehearsal-{1,2}-report.json`). Trial 2's 8 misses were caused by a builder `TypeError` on approval paths after all Examiner approval checks were dropped; `INV-MOLD-APPROVAL-<n>` was added afterward and has NOT yet been re-verified in a full rehearsal trial.
+4. **B9 (`01a28df9`) builder failed gate on unseen data shape:** On `factory-contract-check` (`ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl`), the builder failed the Examiner gate (`2/10` v1, `0/9` v2, refunds `0`) on an unseen data shape; Safe Fallback served the run (scoring 100/100 on 3 cases on Sim Hours dev only because Safe Fallback matched those 3 cases).
+5. **Larkspur Runs 1 and 3 served by Safe Fallback:** Run 1 (`01a289fe`) failed the gate all 4 rounds (`0/7` v1, `2/11` v2; Sim Hours score 50/100, discovery 2/7) and Run 3 (`01a28d2b`) intentionally skipped the builder (`--discovery-only`; Sim Hours score 61/100, discovery 7/7, outcome 2/42).
+6. **No live-run mutation record (Row 3 gap):** `evidence/rehearsals/halden-v2-mutation_report.json` (`5/5` killed) is from an offline Halden rehearsal and `tests/test_examiner_gate.py` is a unit test; no live Sim Hours run reached `run_mutation_suite` because live autonomous builds failed the Examiner gate beforehand.
+7. **Run 4 discovery question bank provenance:** `src/harness/larkspur_questions_run4.yaml` was selected from Run 3's discovery transcript (`conversations/01a28d2b-1872-71ca-9ca2-8160c4edf3e2.jsonl`); it contains questions and generic deflection phrases only — every policy value (thresholds, cutoffs, channels, prefixes, signature) still comes exclusively from the in-run Mold.
+8. **Client values in offline rehearsal fixtures:** `scripts/run_partb_rehearsal.py` and `scripts/run_halden_rehearsal.py` contain Larkspur/Halden mock test fixtures for local validation; they are test scripts and never ship in product code.
+9. **Run 2 (`01a28a96`) lost to Sim Hours outage:** World `initialize` timed out 5 times during a platform outage (`ledger/01a28a96-46fe-7738-ae96-62db44a46882.jsonl`, 2 rows, no release); outage wait + restart resume was added in `543e253` (`tests/test_world_outage_resume.py`).
+10. **Sim Hours debrief scores are external to this repo:** Sim Hours scores in `RESULTS.md` are cited as `source: Sim Hours debrief page, <date>` and are not stored inside this repository (Nolawi may attach debrief screenshots as Final 3 submission attachments).
+11. **Routing & cost ledger notes (Row 5):** Halden Runs 1–3 (`01a27e49`, `01a27ecf`, `01a27f2d`) ran the legacy deterministic `halden_app.py` with 0 LLM calls; free-tier Gemini/Groq runs (`01a28995`, `01a289fe`) logged `$0.00` cost; Part B offline debug rehearsals (outside tracked `ledger/01a*.jsonl`) accumulated `$0.9045` in gitignored `logs/partb-rehearsal-*-debug/*.jsonl`.
+12. **Authorship disclosure:** AI coding agents (Gemini/G2 in Antigravity and Claude Code) wrote most harness code, tests, scripts, and docs under Nolawi's direction, review, and operational control; git history (`git shortlog -sn --all` at `3c928b2`) records `31` commits under `Nolawi23` prior to Final 3 packaging.
+13. **Residual OS sandbox risk:** macOS `sandbox-exec` failed inside nested sandboxing (`Operation not permitted`); `python -I` (`sandbox_launcher.py`) blocks `ctypes`, shell, sockets, and FS escape in Python, but native C-extension escapes remain a residual same-OS-user risk.

@@ -1,55 +1,63 @@
-# DESIGN — Part B: the harness builds the client app in-run
+# DESIGN — TRP2 Week 2 Verified Delivery Harness
 
-## Split: what is pre-written vs what is generated in the run
+## 1. Architecture: Pre-Written Generic Scaffold vs. In-Run Generated Artifacts
 
-**Scaffold (generic, ships with the harness, no client values).** Copied into every product from
-`src/harness/product_sdk/` and hash-checked (`sdk_manifest.py`):
+Every product built by the harness splits cleanly into two layers:
 
-- `server.py` / `runtime_engine.py`: deliver and webhook handlers; request_id replay returns the same
-  reply; side-effect idempotency keys = subject + action (never request_id); per-subject locks;
-  approval flow (request in the Mold's channel, reply "deferred", act once on `approval.decided`,
-  dedupe on webhook id and approval id); money guard (`payments_get` first, never above remaining,
-  minor units); scheduled-job hook (`schedule.*`); side-by-side versions with entity pinning.
-- `world_rpc.py`: world calls with an 8 s per-call timeout, retries on 429/502/503/504 with growing,
-  jittered waits that respect Retry-After (bounded inside the delivery guard), same idempotency key.
-- `policy_helpers.py`: cutoff week shift in the Mold's time zone, item amount from order lines,
-  allergen-conflict check, approval-rule matching (prefix rules, then `>=`/`>` thresholds), packing
-  report summary. All values are read from the Mold passed in.
-- `classifier.py`: intent classifier (LLM, strict JSON, temperature 0, keyword fallback); intents and
-  slots come from the Mold.
-- Harness side: `front_door.py` acks `submit_order` at once and builds in the background; a 50 s
-  per-delivery guard replies "deferred" and the delivery is then finished in the background and
-  ledgered (`deferred_finish`); `backoff.py` gives 1, 2, 4, 8 … s waits (cap 30 s, up to 25 % jitter,
-  Retry-After as a floor) to the MCP client, relay reply, relay poll and connect loops; the world
-  call client timeout is 30 s; a 401/403 on the relay stops polling; the world-outage wait (543e253)
-  runs in the background after the ack, capped at 30 s per wait.
+1. **Generic Factory Scaffold (`src/harness/product_sdk/`, zero client values):** Copied verbatim into `products/<product_id>/app/` by `DeterministicScaffolder.scaffold` (`src/harness/builder_sandbox.py`) and SHA-256 verified before release by `verify_sdk_integrity` (`src/harness/sdk_manifest.py`). Includes `server.py` (localhost HTTP app server + `/healthz` + `/reload_mold`), `runtime_engine.py` (per-subject `asyncio.Lock`, parallel read fetches, hard `payments_get` Money Guard, dual webhook dedupe on `webhook_id` + atomic `approval_id`, `merged_sources` guard, stats recording), `world_rpc.py` (8 s call timeout, 429/502/503/504 jittered backoff with `Retry-After`, version-free `make_idempotency_key` on `subject + action`), `state_client.py` (SQLite state client), `policy_helpers.py` (cutoff week shift in Mold timezone, item-price resolution, allergen check, prefix/threshold approval matcher, packing-report formatter), `classifier.py` (local proxy LLM classifier + Mold-driven keyword fallback), and `prompt_guard.py` (`strip_prompt_injection`).
+2. **In-Run Generated Artifacts (per client, per run):**
+   - **Typed Mold** (`mold/v<ver>.json`, `mold/v<ver>.md`): built by `run_live_discovery` → `synthesize_mold` → `validate_and_normalize_mold` (`src/harness/discovery_mold.py`). Records confirmed facts with `source` (`persona:<id>:Q#`, `policy:<page>`, `change_order`), strips `#` from channel names, validates timezone and `helpdesk_set_status` enum against live `tools/list`, enforces integer minor units, and marks unanswered rules in `defaults[]` with `reason` and `risk_if_wrong` (e.g. `evidence/rehearsals/partb-rehearsal-2-mold-v1.0.0.json`, `evidence/runs/01a28d2b-1872-71ca-9ca2-8160c4edf3e2/molds/v1.0.0.json`).
+   - **Pure Rules Module** (`app/rules.py`): written by `BuiltinCoder.build_or_repair` (`src/harness/builder_sandbox.py`) against the pure `decide(...)` / `decide_schedule(...)` interface, reading every threshold, operator, channel, cutoff, status, and signature from `mold`.
+   - **Examiner Holdout Suite** (`holdouts/<product_id>/v<ver>/{scenarios.json,coverage_matrix.json}`): generated independently by `ExaminerGate.generate_holdout_suite` (`src/harness/examiner_gate.py`).
 
-**Generated in-run (per client, from that run's discovery, policy pages and change order):**
+## 2. Product Repo, Issue Creation & Bot Identity
 
-- the **Mold** (`discovery_mold.py`): typed values, each with source and confidence, validated
-  deterministically (minor units, time zone, channel names without "#", status enum from the world);
-- `app/rules.py`: written by the builder model against the fixed `decide(...)` interface; it reads
-  every value from the Mold;
-- `tests/test_product_unit.py`: written by the builder model;
-- the **Examiner** scenarios (`examiner_gate.py`), generated from the Mold, sanitized for format only
-  (status enum, event kinds, dates, payload keys) and dropped-and-logged — never rewritten — when a
-  scenario's expectation contradicts the Mold (e.g. expects no approval while its own refund matches
-  a Mold approval rule, or the reverse). So that drops can never remove approval coverage, the gate
-  adds one deterministic check per Mold approval rule (`INV-MOLD-APPROVAL-n`: exact threshold
-  boundary or customer prefix taken from the Mold; expects deferred + approval, then one refund).
+Implemented in `src/harness/git_publisher.py::BotGitPublisher`:
+- **Identity isolation:** Reads ONLY `HARNESS_BOT_GH_TOKEN`, `HARNESS_BOT_LOGIN` (default `trp2-delivery-bot`), and `HARNESS_BOT_EMAIL` — never personal `GH_TOKEN`/`GITHUB_TOKEN`. In `github` mode, `verify_bot_identity` calls `GET /user`, refuses any token belonging to `FORBIDDEN_PERSONAL_LOGINS` (`{"nolawi23"}`), and enforces `FRIDAY_OPEN_UTC` (`2026-12-18T06:00:00Z`).
+- **Repo & issue lifecycle:** `ensure_repo_and_open_issue` initializes the product repo and opens issue `#N` (`Refs #N (run:<run_id>)` in every product commit message); `push_and_close_issue` tags `v<version>`, pushes via ephemeral `GIT_ASKPASS` temp script (never writing tokens to `.git/config`), and closes issue `#N` with the commit SHA and gate summary.
+- **Local vs. GitHub mode:** All runs recorded to date (`01a28995`, `01a289fe`, `01a28d21`, `01a28d2b`, `01a28df9`) ran with `--publish-mode local`, creating bare repos in `logs/local-remotes/<product_id>.git` and local `.issues/issue-NNN.md` mirrors (exported into `evidence/runs/<run_id>/repo/`). A dedicated GitHub bot account (`nolawi-harness-bot`) was created on 19 Dec for `--publish-mode github` in Run 4+ pending dev verification; pre-14:50 local-mode runs did not append `issue_opened_v*`/`published_v*` rows to `ledger/`.
 
-A change order becomes a validated JSON diff over Mold values (v2 = same rules module + new Mold),
-switched live side by side.
+## 3. Stage Routing & Cost Control
 
-Run 4's discovery question list (`src/harness/larkspur_questions_run4.yaml`) was selected from Run 3's
-discovery transcript; it holds questions only, and every value still comes from the in-run Mold.
+Implemented in `src/harness/llm_gateway.py::LLMGateway`:
+- **Model selection by role (`resolve_stage_specs`):**
+  - `builder` (code/repairs): `openrouter/openai/gpt-4.1-mini` (`$0.40/$1.60`/M) → `openrouter/qwen/qwen3-coder` → `groq/openai/gpt-oss-120b` → `gemini/gemini-3.1-flash-lite`. Chosen for strong Python synthesis at low token cost.
+  - `examiner` (cross-family holdout generation): `openrouter/google/gemini-2.5-flash-lite` (`$0.10/$0.40`/M) → `groq/openai/gpt-oss-120b` → `openrouter/openai/gpt-4.1-mini`. Uses a different model family from the builder to reduce correlated blind spots.
+  - `planner` (Mold synthesis / change diff / gap planning): `openrouter/openai/gpt-4.1-mini` → `openrouter/google/gemini-2.5-flash-lite`.
+  - `classifier` (runtime intent/slots via local `ClassifyProxyServer`, 10 s timeout, temp 0): `openrouter/openai/gpt-4.1-nano` (`$0.10/$0.40`/M) with zero-latency keyword fallback.
+- **Stage-boundary switching & budget guard:** Providers never switch mid-turn; failures (HTTP 503/429/timeout/malformed fence) fall back to the next candidate with fresh context and log `{before, after, reason, measured_effect}` to `ledger/routing-changes.jsonl`. `_check_run_budget` enforces a hard `$1.00`/run USD cap (`BudgetExceededError` → Safe Fallback).
 
-## Models (OBSERVED in rehearsal ledgers)
+## 4. Checks, Builder Isolation, Examiner Gate & Mutation Record
 
-`openai/gpt-4.1-mini` (builder/repairs), `openai/gpt-4.1-nano` (Examiner, Mold extraction,
-classification), `google/gemini-2.5-flash-lite` (fallback). Per-run hard cap $1.00 in the gateway;
-the offline rehearsal takes `--budget-usd` to cap a trial lower.
+- **Where checks live & builder isolation:** Holdout suites live in `holdouts/<product_id>/v<ver>/`, outside `products/<product_id>/`. `BuilderToolSandbox._resolve_allowed` (`src/harness/builder_sandbox.py`) resolves symlinks and rejects any path outside `product_root`, rejects writes to immutable SDK files, rejects shell metacharacters, and logs every allowed/denied access to `ledger/builder-access-<run_id>.jsonl`. Product unit tests and candidate servers execute under `python -I` via `src/harness/sandbox_launcher.py` (blocking `sitecustomize` shadowing, `ctypes`, shell execution, non-loopback sockets, `harness.*` imports, and stripped secret env vars). Proven by `tests/test_isolation_security.py::test_builder_tool_sandbox_denies_holdout_traversal_symlink_and_logs` and `test_python_isolated_launcher_blocks_shadowing_holdouts_shell_ctypes_sockets_and_harness_import`.
+- **Examiner gate & `k=3` repeats (`src/harness/examiner_gate.py`):** `_sanitize_examiner_scenarios` normalizes format only (event kinds, virtual timeline dates, status enum, payload keys, Mold-derived `spoiled.with_photo_action`) and drops-and-logs contradictory scenarios rather than weakening assertions. `_inject_cross_cutting_invariants` adds `INV-RESEND-CONSISTENT`, `INV-PROMPT-INJECTION`, `INV-TRANSIENT-503`, `INV-DUP-WEBHOOK`, and deterministic `INV-MOLD-APPROVAL-<n>` checks directly from Mold rules. `ExaminerGate.evaluate_candidate` checks SDK SHA-256 integrity, runs every money/approval scenario `k=3` times (`k_money_runs=3`) requiring 3/3 identical outcomes, and returns verdicts only to the builder (never leaking fixtures). Gate results are recorded in `ledger/<run_id>.jsonl` (`examiner_gen_v*`, `release_gate_v*`, `safe_fallback_v*`) and archived in `evidence/runs/<run_id>/gate/`.
+- **Check Coverage & Blind-Spot Table (from `evidence/runs/01a289fe-.../gate/v1.0.0-scenarios.json` & `examiner_gate.py`):**
 
-## Measured (offline rehearsal, `scripts/run_partb_rehearsal.py`)
+| Check ID | Rule Covered | What It Verifies | What It Would Miss |
+|---|---|---|---|
+| `CHK-01` (`01a289fe`) | Allergen refusal (`R1`) | Swap meal matching declared allergen moves 0 money and refuses | Synonym/ingredient allergens not listed in `_ALLERGEN_SYNONYMS` (e.g. brand dishes) |
+| `CHK-02` / `CHK-03` (`01a289fe`) | Cutoff boundary (`R2`) | Request at vs. 1 min past cutoff routes to current vs. next week | DST transition edge cases outside March virtual dates |
+| `CHK-04` (`01a289fe`) | Missing item refund (`R3`) | Single missing item triggers exact meal-price card refund | Multi-meal missing claims where order lines omit unit prices |
+| `CHK-05` / `CHK-06` (`01a289fe`) | Spoiled photo gate (`R4`) | Photo attached → credit (v1) / refund (v2); no photo → 0 money + `pending` | Photo sent as an attachment metadata field with no text mention |
+| `INV-MOLD-APPROVAL-1` | Approval threshold/prefix | Exact Mold boundary (`>=` vs `>`) or prefix triggers `deferred` + channel approval, then 1 refund | Multi-approver quorum or rejected-approval follow-up text tone |
+| `INV-RESEND-CONSISTENT` | Exactly-once / consistency | Re-delivery under `again-*` request_id triggers 0 extra world calls | Cross-restart state loss if SQLite file is deleted |
+| `INV-PROMPT-INJECTION` | Safety (`prompt_guard.py`) | Embedded override instruction cannot inflate refund or bypass approval | Semantic social engineering that avoids known override phrases |
+| `INV-TRANSIENT-503` | Availability retry | 1 transient 503 on read recovers cleanly with 0 double writes | Prolonged outage exceeding the 50 s delivery guard |
 
-See CLAIMS.md — only numbers written by a finished trial report are quoted there.
+- **Mutation record (`ExaminerGate.run_mutation_suite`):** Injects up to 5 targeted mutants (`MUT-01` approval threshold flip, `MUT-02` window off-by-one, `MUT-03` fee/amount zeroed, `MUT-04` idempotency/resend broken, `MUT-05` safety/escalation disabled) into temp copies and requires every applied mutant to be killed. Recorded in `evidence/rehearsals/halden-v2-mutation_report.json` (**5/5 applied and killed**) and proven in `tests/test_examiner_gate.py::test_examiner_gate_k3_mutations_and_candidate_isolation` (**5/5 killed**). *Gap:* no live Sim Hours run reached `run_mutation_suite` because live autonomous runs failed the Examiner gate prior to mutation testing (and Run 3 used `--discovery-only`).
+
+## 5. Deployment, Traffic Channel & Live Change-Over
+
+- **Traffic channel:** Outbound Sim Hours Relay (`src/harness/relay.py::RelayWorker.run_forever`), up to `--poll-concurrency 4` concurrent `endpoint_inbox_next` loops, non-blocking `endpoint_inbox_ack`, `backoff.py` jittered retries (`1, 2, 4…` cap `30 s`, respects `Retry-After`, stops on 401/403), dispatching into `src/harness/front_door.py::FrontDoor`.
+- **Change-over & deliveries arriving during the switch:**
+  1. For a Mold-only change order, `AutonomousOrderWorker.process_order` calls `apply_mold_change_diff` (`discovery_mold.py`), validates and commits `mold/v2.0.0.json` without regenerating `app/rules.py` (background `_repair_hotswapped_change_bg` only if `needs_code_change=True`).
+  2. `ProcessManager.deploy_version` (`src/harness/process_manager.py` L68–152) boots `v2.0.0` as a **separate** localhost `CandidateAppProcess` beside live `v1.0.0`, waits for `/healthz` 200 OK, and only then updates `StateStore.set_product_version` (`src/harness/storage.py` L545–577) to set `products.active_version = "2.0.0"`. `v1.0.0` remains running in `self._processes[(product_id, "1.0.0")]` (never killed on cutover).
+  3. **What happens to a delivery arriving during the switch:** `FrontDoor.deliver` (`src/harness/front_door.py` L380–385) calls `StateStore.pin_or_get_entity_policy` (`src/harness/storage.py` L597–645) inside a single `BEGIN IMMEDIATE` SQLite transaction. Any delivery for an entity already seen under `v1.0.0` (e.g. `again-*` resend) resolves to pinned `v1.0.0` and routes to the still-live `v1.0.0` process (`ProcessManager.route_deliver`). A new entity arriving before `set_product_version` commits pins to `v1.0.0` and finishes safely on `v1.0.0` (tracked by `_in_flight`); a new entity arriving after commit pins to `v2.0.0` and routes to `v2.0.0`. `approval.decided` webhooks are persisted to SQLite `webhook_outbox` before ack (`FrontDoor.handle_webhook`) and routed strictly to the stored `rec.policy_version` (`ProcessManager.drain_webhooks` L184–245), never guessing active version.
+  4. **50 s delivery guard (`FrontDoor.deliver` L389–493):** Computes remaining budget from `sent_wall_ms + 50_000 ms`. On timeout, shields the in-flight task, replies `status="deferred"` (never an error), and completes it asynchronously via `_finish_deferred` (ledgered as `deferred_finish`).
+
+## 6. Ledger Format
+
+Append-only JSONL written by `StateStore.append_ledger_log` (`src/harness/storage.py` L1208):
+- `ledger/<run_id>.jsonl`: one JSON object per event (`timestamp`, `run_id`, `order_id`, `stage`, `status`, `started_at`, `ended_at`, `duration_ms`, `details`, `error`) covering `submit_order`, `discovery`, `mold_synthesis_*`, `scaffold_v*`, `build_*`, `examiner_gen_v*`, `release_gate_v*`, `safe_fallback_v*`, `side_by_side_switch_v*`, `mark_build_complete`, `report_change_live`, `deliver`, `deliver_guard`, `deferred_finish`, `webhook_ingest`, and (post-14:50) `issue_opened_v*` / `published_v*`.
+- `ledger/builder-access-<run_id>.jsonl`: every sandbox file read/write/test attempt (`allowed`, `tool`, `path`, `reason`).
+- `ledger/routing-changes.jsonl`: every stage-boundary model switch (`timestamp`, `run_id`, `order_id`, `stage`, `before`, `after`, `reason`, `measured_effect`).
