@@ -314,8 +314,17 @@ class BotGitPublisher:
             push_env["GIT_ASKPASS"] = str(askpass)
             push_env["HARNESS_ASKPASS_USER"] = owner
             push_env["HARNESS_ASKPASS_TOKEN"] = self._bot_token
+            # Ignore OS/user credential helpers (e.g. macOS osxkeychain, gh) so a personal
+            # GitHub login can never be used for the push: only the bot token via GIT_ASKPASS.
+            push_env["GIT_CONFIG_NOSYSTEM"] = "1"
             proc = subprocess.run(
-                ["git", "-C", str(product_root), "push", push_url, "HEAD:refs/heads/main", f"refs/tags/{tag}"],
+                [
+                    "git",
+                    "-c", "credential.helper=",
+                    "-c", "credential.https://github.com.helper=",
+                    "-C", str(product_root),
+                    "push", push_url, "HEAD:refs/heads/main", f"refs/tags/{tag}",
+                ],
                 shell=False,
                 env=push_env,
                 capture_output=True,
