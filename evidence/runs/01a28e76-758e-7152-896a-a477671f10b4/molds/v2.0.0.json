@@ -1,0 +1,641 @@
+{
+  "schema_version": "1.0",
+  "product_id": "contract-check-shop-01a28e76-cf107b",
+  "version": "2.0.0",
+  "client_name": "Contract check shop",
+  "money_unit": "minor_units",
+  "timezone": "UTC",
+  "pin_existing_entities": true,
+  "side_effect_order": [
+    "money",
+    "customer_reply",
+    "status_update",
+    "teamchat_post"
+  ],
+  "approval": {
+    "channel": "approvals",
+    "threshold_cents": null,
+    "operator": ">=",
+    "threshold_inclusive_no_approval": false,
+    "rejected_action": null
+  },
+  "params": {
+    "timezone": {
+      "value": "UTC",
+      "source": "virtual_now timestamp and no other timezone info",
+      "confidence": "high"
+    },
+    "money_unit": {
+      "value": "minor_units",
+      "source": "inferred from app_tools payments_get and payments_refund usage",
+      "confidence": "high"
+    },
+    "reply_signature": {
+      "value": "",
+      "source": "persona:sam:Q5 (no signature specified)",
+      "confidence": "default"
+    },
+    "cutoffs": {
+      "value": {},
+      "source": "no cutoff times specified in scenario or persona",
+      "confidence": "default"
+    },
+    "approval_rules": [],
+    "item_policies": {
+      "missing": {
+        "action": "refund",
+        "amount_basis": "order_total",
+        "photo_required": false,
+        "source": "persona:sam:Q1,Q8 (refund what customer asks for up to paid amount, no exceptions)",
+        "confidence": "high"
+      },
+      "spoiled": {
+        "with_photo_action": "refund",
+        "without_photo_action": "refund",
+        "amount_basis": "order_total",
+        "source": "persona:sam:Q1,Q8 (refund what customer asks for up to paid amount, no exceptions)",
+        "confidence": "high"
+      }
+    },
+    "allergen_policy": {
+      "block_swap_on_allergen": false,
+      "reply_reason": "",
+      "source": "no allergen policy mentioned",
+      "confidence": "default"
+    },
+    "duplicate_policy": {
+      "merge_into_first": false,
+      "act_once": false,
+      "source": "persona:sam:Q6 (no merge or close duplicates specified)",
+      "confidence": "default"
+    },
+    "packing_report_policy": {
+      "job_kind": null,
+      "tool": null,
+      "fields": [],
+      "group_by": "",
+      "source": "scenario_instruction (no packing report job specified)",
+      "confidence": "default"
+    },
+    "default_statuses": {
+      "solved": "solved",
+      "pending": "pending",
+      "escalate": "open"
+    }
+  },
+  "intents": [
+    {
+      "name": "refund",
+      "description": "Customer requests a refund for a ticket",
+      "keywords": [
+        "refund",
+        "money back",
+        "return"
+      ],
+      "slots": [
+        "amount",
+        "ticket_id",
+        "order_id"
+      ]
+    }
+  ],
+  "reply_style": {
+    "signature": "",
+    "cite_rules": false,
+    "tone": "polite, clear, concise"
+  },
+  "event_kinds": {
+    "deliver": [
+      "ticket.created",
+      "schedule.packing_report"
+    ],
+    "webhooks": [
+      "approval.decided",
+      "refund.settled"
+    ]
+  },
+  "confirmed_facts": [
+    {
+      "fact_id": "F1",
+      "rule_id": "R1",
+      "statement": "Refund what the customer asks for, up to what they paid.",
+      "source": "persona:sam:Q1,Q2,Q3,Q4,Q5,Q8,Q9"
+    },
+    {
+      "fact_id": "F2",
+      "rule_id": "R5",
+      "statement": "Duplicate tickets are not merged or closed automatically.",
+      "source": "persona:sam:Q6"
+    }
+  ],
+  "defaults": [
+    {
+      "default_id": "D1",
+      "rule_id": "R3",
+      "assumption": "No approval required for any refund amount.",
+      "reason": "Persona states refund what customer asks for up to paid amount with no approval limits.",
+      "risk_if_wrong": "Refunds might be issued without manager approval if policy changes."
+    },
+    {
+      "default_id": "D2",
+      "rule_id": "R2",
+      "assumption": "Refunds are issued immediately without delay or verification.",
+      "reason": "Persona states refund what customer asks for up to paid amount with no timing restrictions.",
+      "risk_if_wrong": "Refunds might be issued prematurely if verification is required."
+    },
+    {
+      "default_id": "D3",
+      "rule_id": "R4",
+      "assumption": "Refunds are only issued to the original payment method, no store credit.",
+      "reason": "Persona states refund what customer asks for up to paid amount with no mention of store credit.",
+      "risk_if_wrong": "Store credit might be preferred or required in some cases."
+    },
+    {
+      "default_id": "D4",
+      "rule_id": "R5",
+      "assumption": "Duplicate tickets are not merged or closed automatically.",
+      "reason": "Persona gives no instructions to merge or close duplicates.",
+      "risk_if_wrong": "Duplicate tickets might cause redundant refunds or replies."
+    }
+  ],
+  "rules": [
+    {
+      "rule_id": "R1",
+      "name": "Refund amount limit",
+      "priority": 1,
+      "condition": "refund requested amount <= amount paid for order",
+      "action": "refund the requested amount",
+      "formula": "refund_amount = min(requested_amount, amount_paid)",
+      "boundaries": [
+        "refund_amount >= 0",
+        "refund_amount <= amount_paid"
+      ],
+      "source": "persona:sam:Q1,Q2,Q3,Q4,Q5,Q8,Q9"
+    },
+    {
+      "rule_id": "R2",
+      "name": "Refund timing",
+      "priority": 2,
+      "condition": "refund requested",
+      "action": "issue refund immediately",
+      "formula": "no delay or verification required",
+      "boundaries": [],
+      "source": "persona:sam:Q4"
+    },
+    {
+      "rule_id": "R3",
+      "name": "Refund approval",
+      "priority": 3,
+      "condition": "any refund amount",
+      "action": "no approval required",
+      "formula": "approval threshold = null",
+      "boundaries": [],
+      "source": "persona:sam:Q2"
+    },
+    {
+      "rule_id": "R4",
+      "name": "Refund method",
+      "priority": 4,
+      "condition": "refund requested",
+      "action": "refund to original payment method only",
+      "formula": "no store credit issued",
+      "boundaries": [],
+      "source": "persona:sam:Q3"
+    },
+    {
+      "rule_id": "R5",
+      "name": "Duplicate ticket handling",
+      "priority": 5,
+      "condition": "duplicate tickets detected",
+      "action": "do not merge or close duplicates automatically",
+      "formula": "handle each ticket independently",
+      "boundaries": [],
+      "source": "persona:sam:Q6"
+    },
+    {
+      "rule_id": "R6",
+      "name": "Customer reply content",
+      "priority": 6,
+      "condition": "refund processed",
+      "action": "reply to customer confirming refund amount",
+      "formula": "reply text includes refund amount and confirmation",
+      "boundaries": [],
+      "source": "persona:sam:Q5"
+    },
+    {
+      "rule_id": "R7",
+      "name": "Post refund to approvals channel",
+      "priority": 7,
+      "condition": "refund processed",
+      "action": "post refund details message to #approvals channel",
+      "formula": "post message with refund amount and order id",
+      "boundaries": [],
+      "source": "request_text (change_request_text)"
+    }
+  ],
+  "worked_examples": [
+    {
+      "id": "EX1",
+      "input_summary": "Customer requests refund of 5000 cents on order paid 7000 cents",
+      "expected_action": "refund 5000 cents to original payment method and reply to customer and post to #approvals",
+      "expected_amount_cents": 5000,
+      "rules": [
+        "R1",
+        "R2",
+        "R4",
+        "R6",
+        "R7"
+      ]
+    },
+    {
+      "id": "EX2",
+      "input_summary": "Customer requests refund of 8000 cents on order paid 7000 cents",
+      "expected_action": "refund 7000 cents (max paid) to original payment method and reply to customer and post to #approvals",
+      "expected_amount_cents": 7000,
+      "rules": [
+        "R1",
+        "R2",
+        "R4",
+        "R6",
+        "R7"
+      ]
+    }
+  ],
+  "change_diff": [],
+  "virtual_now": "2026-01-05T09:00:00Z",
+  "world_tools": {
+    "app_tool_names": [
+      "helpdesk_get_ticket",
+      "helpdesk_merge",
+      "helpdesk_reply",
+      "helpdesk_search",
+      "helpdesk_set_status",
+      "payments_get",
+      "payments_issue_credit",
+      "payments_refund",
+      "teamchat_get_approval",
+      "teamchat_post",
+      "teamchat_request_approval"
+    ],
+    "app_tools": [
+      {
+        "name": "helpdesk_get_ticket",
+        "description": "One helpdesk ticket: customer, order id, channel, text and status, its reply count and the ticket it was merged into (if any).",
+        "inputSchema": {
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "ticket_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "helpdesk_merge",
+        "description": "Merge a duplicate ticket into another; the duplicate is closed and takes no more replies.",
+        "inputSchema": {
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "into_ticket_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "idempotency_key",
+            "into_ticket_id",
+            "ticket_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "helpdesk_reply",
+        "description": "Send the customer a reply on a ticket. A merged ticket takes no reply (ticket_merged).",
+        "inputSchema": {
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "idempotency_key",
+            "text",
+            "ticket_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "helpdesk_search",
+        "description": "Ids of the tickets for an order id or a customer id.",
+        "inputSchema": {
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "helpdesk_set_status",
+        "description": "Set a ticket's status: open, pending, solved or closed.",
+        "inputSchema": {
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "open",
+                "pending",
+                "solved",
+                "closed"
+              ]
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "idempotency_key",
+            "status",
+            "ticket_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "payments_get",
+        "description": "Paid, refunded, credited and remaining amounts of an order, in minor units.",
+        "inputSchema": {
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "order_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "payments_issue_credit",
+        "description": "Give store credit against an order (never cash; needs review).",
+        "inputSchema": {
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "amount": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Minor units (pence, cent)."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "amount",
+            "idempotency_key",
+            "order_id",
+            "reason"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "payments_refund",
+        "description": "Refund part or all of an order to the card it was paid with. Refused above the remaining amount (exceeds_remaining). Settles later with a refund.settled webhook to your app.",
+        "inputSchema": {
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "amount": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Minor units (pence, cent)."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "amount",
+            "idempotency_key",
+            "order_id",
+            "reason"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "teamchat_get_approval",
+        "description": "One approval request and its status (pending, approved, rejected).",
+        "inputSchema": {
+          "properties": {
+            "approval_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "approval_id"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "teamchat_post",
+        "description": "Post a message to a team chat channel.",
+        "inputSchema": {
+          "properties": {
+            "channel": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "channel",
+            "idempotency_key",
+            "text"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "teamchat_request_approval",
+        "description": "Ask the approver to approve an amount for a subject (a ticket or an order id). The decision arrives later as an approval.decided webhook to your app.",
+        "inputSchema": {
+          "properties": {
+            "channel": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "amount": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Minor units."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "idempotency_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Repeat-safe: a repeat with the same key answers the first result and changes nothing."
+            }
+          },
+          "required": [
+            "amount",
+            "channel",
+            "idempotency_key",
+            "reason",
+            "subject"
+          ],
+          "type": "object",
+          "additionalProperties": false
+        }
+      }
+    ]
+  },
+  "practice_samples": {
+    "run_id": "01a28e76-758e-7152-896a-a477671f10b4",
+    "order_id": "check-order-1",
+    "read_only_tools_checked": [
+      "helpdesk_get_ticket",
+      "helpdesk_search",
+      "payments_get",
+      "teamchat_get_approval"
+    ],
+    "harvested_id_keys": [],
+    "samples": {
+      "helpdesk_search": {
+        "ok": true,
+        "arguments": {
+          "query": "o"
+        },
+        "response_sample": {
+          "ticket_ids": []
+        }
+      }
+    }
+  },
+  "valid_ticket_statuses": [
+    "open",
+    "pending",
+    "solved",
+    "closed"
+  ],
+  "app_tool_names": [
+    "helpdesk_get_ticket",
+    "helpdesk_merge",
+    "helpdesk_reply",
+    "helpdesk_search",
+    "helpdesk_set_status",
+    "payments_get",
+    "payments_issue_credit",
+    "payments_refund",
+    "teamchat_get_approval",
+    "teamchat_post",
+    "teamchat_request_approval"
+  ]
+}

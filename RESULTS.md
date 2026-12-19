@@ -16,14 +16,19 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | `01a28d21` | Contract check shop (dev, --discovery-only) | 5 | 3 (handled:3) | 286.0 / 669.2 | 21 | 3 | 7,368 | $0.0050 | safe fallback (v1.0.0, v2.0.0; `--discovery-only`) | `ledger/01a28d21-7450-70d7-9332-7a4de1086907.jsonl`, `deliveries/01a28d21-7450-70d7-9332-7a4de1086907.jsonl`, `conversations/01a28d21-7450-70d7-9332-7a4de1086907.jsonl` |
 | `01a28d2b` | Larkspur Pantry Run 3 (graded, --discovery-only) | 49 | 311 (deferred:5, handled:306) | 370.0 / 49735.3 | 332 | 1 | 10,575 | $0.0074 | safe fallback (v1.0.0, v2.0.0; `--discovery-only`) | `ledger/01a28d2b-1872-71ca-9ca2-8160c4edf3e2.jsonl`, `deliveries/01a28d2b-1872-71ca-9ca2-8160c4edf3e2.jsonl`, `conversations/01a28d2b-1872-71ca-9ca2-8160c4edf3e2.jsonl` |
 | `01a28df9` | Contract check shop (B9 dev) | 16 | 3 (handled:3) | 37026.0 / 37183.8 | 63 | 19 | 144,564 | $0.0871 | gate v1.0.0:2/10, v2.0.0:0/9, v3.0.0:1/11; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl`, `deliveries/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl`, `conversations/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl` |
+| `01a28e76` | Contract check shop (dev, github push fallback) | 9 | 3 (handled:3) | 924.0 / 1461.0 | 63 | 22 | 204,786 | $0.1478 | gate v1.0.0:2/11, v2.0.0:0/10; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl`, `deliveries/01a28e76-758e-7152-896a-a477671f10b4.jsonl`, `conversations/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e8a` | Larkspur Pantry Run 4 (graded, github publish) | 10 | 0 (0) | N/A / N/A | 28 | 10 | 109,854 | $0.0806 | gate v1.0.0:13/15; safe fallback (v1.0.0); order failed (MCPToolError: MCP tool 'mark_build_complete' failed: {") | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl`, `conversations/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28eda` | Larkspur Pantry Run 5 (graded, github publish) | 10 | 311 (handled:311) | 715.0 / 38577.1 | 365 | 20 | 236,873 | $0.1766 | gate v1.0.0:12/17, v2.0.0:1/16; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `deliveries/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `conversations/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28f1c` | Larkspur Pantry Run 6 (graded, github publish) | 10 | 311 (deferred:4, handled:307) | 3305.0 / 39949.9 | 382 | 20 | 244,418 | $0.1825 | gate v1.0.0:18/19, v2.0.0:1/15; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `deliveries/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `conversations/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f66` | Larkspur Pantry Run 7 (graded, live mutation gate) | 10 | 96 (deferred:6, handled:90) | 3272.5 / 44547.9 | 126 | 5 | 57,822 | $0.0417 | gate v1.0.0:14/14 (mut 3/4); safe fallback (v1.0.0) | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `deliveries/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `conversations/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
 
 ### Aggregate Ledger Totals (Direct Sum Across All Run Ledgers)
 
-- **Run ledger files summed:** `10` files (`ledger/<run_id>.jsonl`, excluding `builder-access-*.jsonl` and `routing-*.jsonl`).
-- **Total ledger lines:** `1229`
-- **Total LLM call rows:** `81`
-- **Total tokens:** `580,670` (prompt: `346,472`, completion: `234,198`)
-- **Total recorded LLM cost (USD):** `$0.099561` (free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).
+- **Run ledger files summed:** `15` files (`ledger/<run_id>.jsonl`, excluding `builder-access-*.jsonl` and `routing-*.jsonl`).
+- **Total ledger lines:** `2193`
+- **Total LLM call rows:** `158`
+- **Total tokens:** `1,434,423` (prompt: `854,284`, completion: `580,139`)
+- **Total recorded LLM cost (USD):** `$0.728654` (free-tier Gemini/Groq runs record `$0.0000`; OpenRouter runs compute cost from published per-1M rates in `src/harness/llm_gateway.py`).
 
 ## Deliberate routing change: free-tier Gemini -> OpenRouter (19 Dec)
 
@@ -34,7 +39,12 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | Before (free-tier Gemini/Groq) | `01a28995` | 22 | 1 (4.5%) | 4 | 236,387 | $0.0000 | gate v1.0.0:0/7, v2.0.0:0/7; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28995-e3f2-7299-a60e-345215cfe6e8.jsonl`, `ledger/routing-changes.jsonl` |
 | Before (free-tier Gemini/Groq) | `01a289fe` | 36 | 16 (44.4%) | 17 | 181,776 | $0.0000 | gate v1.0.0:0/7, v2.0.0:2/11; safe fallback (v1.0.0, v2.0.0) | `ledger/01a289fe-22a4-775a-b99c-b9550b068e5a.jsonl`, `ledger/routing-changes.jsonl` |
 | After (OpenRouter, 1-call `--discovery-only`) | `01a28d2b` | 1 | 0 (0.0%) | 0 | 10,575 | $0.0074 | safe fallback (v1.0.0, v2.0.0; `--discovery-only`) | `ledger/01a28d2b-1872-71ca-9ca2-8160c4edf3e2.jsonl`, `ledger/routing-changes.jsonl` |
-| After (OpenRouter, full autonomous build) | `01a28df9` | 19 | 0 (0.0%) | 0 | 144,564 | $0.0871 | gate v1.0.0:2/10, v2.0.0:0/9, v3.0.0:1/11; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, B9 dev) | `01a28df9` | 19 | 0 (0.0%) | 0 | 144,564 | $0.0871 | gate v1.0.0:2/10, v2.0.0:0/9, v3.0.0:1/11; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, dev github test) | `01a28e76` | 22 | 0 (0.0%) | 0 | 204,786 | $0.1478 | gate v1.0.0:2/11, v2.0.0:0/10; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, Run 4) | `01a28e8a` | 10 | 0 (0.0%) | 0 | 109,854 | $0.0806 | gate v1.0.0:13/15; safe fallback (v1.0.0); order failed (MCPToolError: MCP tool 'mark_build_complete' failed: {") | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, Run 5) | `01a28eda` | 20 | 0 (0.0%) | 0 | 236,873 | $0.1766 | gate v1.0.0:12/17, v2.0.0:1/16; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, Run 6) | `01a28f1c` | 20 | 0 (0.0%) | 0 | 244,418 | $0.1825 | gate v1.0.0:18/19, v2.0.0:1/15; safe fallback (v1.0.0, v2.0.0) | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl`, `ledger/routing-changes.jsonl` |
+| After (OpenRouter, Run 7) | `01a28f66` | 5 | 0 (0.0%) | 0 | 57,822 | $0.0417 | gate v1.0.0:14/14 (mut 3/4); safe fallback (v1.0.0) | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl`, `ledger/routing-changes.jsonl` |
 
 **Measured effect:** Failed LLM calls dropped from `4.5%` (`1/22` in `01a28995`) and `44.4%` (`16/36` in `01a289fe`) with `21` routing fallbacks down to **`0.0%`** (`0/1` in `01a28d2b`) and **`0.0%`** (`0/19` in `01a28df9`) with **`0` routing fallbacks** at `$0.0871` for `01a28df9`. However, the Examiner gate **still failed** in `01a28df9` (`v1.0.0`: `2/10`, `v2.0.0`: `0/9`, `v3.0.0` resume: `1/11`; served by Safe Fallback), showing that switching models eliminated provider/transport failures without yet solving unseen-data-shape codegen.
 
@@ -123,6 +133,83 @@ Generated deterministically by `scripts/build_reports.py` strictly from tracked 
 | `01a28df9` | `repair_r2_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,562 | 2,514 | 9,076 | $0.006647 | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl` |
 | `01a28df9` | `repair_r3_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,347 | 2,425 | 8,772 | $0.006419 | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl` |
 | `01a28df9` | `repair_r3_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,562 | 2,514 | 9,076 | $0.006071 | `ledger/01a28df9-7cbf-74ac-bc55-64a47770b55d.jsonl` |
+| `01a28e76` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 3,902 | 3,795 | 7,697 | $0.007633 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `build_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,883 | 3,512 | 9,395 | $0.007972 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,915 | 3,555 | 9,470 | $0.008054 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `build_v2.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,884 | 2,825 | 9,709 | $0.007274 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `discovery_gap_plan_r1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 1,285 | 299 | 1,584 | $0.000992 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `discovery_gap_plan_r2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 1,723 | 6 | 1,729 | $0.000699 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 5,385 | 9,479 | 14,864 | $0.004330 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `examiner_gen_v2.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 5,453 | 8,994 | 14,447 | $0.004143 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 3,651 | 2,015 | 5,666 | $0.004684 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `mold_synthesis_2.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,533 | 2,041 | 7,574 | $0.005479 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r1_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,304 | 3,603 | 10,907 | $0.008686 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r1_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,916 | 3,593 | 9,509 | $0.008115 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r1_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,922 | 3,600 | 9,522 | $0.008129 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r1_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,309 | 3,561 | 10,870 | $0.008621 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r2_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,302 | 3,591 | 10,893 | $0.008666 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r2_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,928 | 3,575 | 9,503 | $0.008091 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r2_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,924 | 3,550 | 9,474 | $0.007474 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r2_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,470 | 3,542 | 11,012 | $0.008079 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r3_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,304 | 3,631 | 10,935 | $0.008731 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r3_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,925 | 3,576 | 9,501 | $0.006901 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r3_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,925 | 3,583 | 9,508 | $0.006912 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e76` | `repair_r3_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,470 | 3,547 | 11,017 | $0.008087 | `ledger/01a28e76-758e-7152-896a-a477671f10b4.jsonl` |
+| `01a28e8a` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 4,673 | 5,116 | 9,789 | $0.010055 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,846 | 9,170 | 17,016 | $0.004453 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,380 | 3,416 | 8,796 | $0.007618 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r1_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,827 | 3,835 | 11,662 | $0.008691 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r2_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,860 | 3,841 | 11,701 | $0.009290 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r2_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,086 | 3,747 | 9,833 | $0.007854 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r2_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,090 | 3,761 | 9,851 | $0.007878 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r3_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,864 | 3,748 | 11,612 | $0.008566 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r3_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,081 | 3,711 | 9,792 | $0.008370 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28e8a` | `repair_r3_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,086 | 3,716 | 9,802 | $0.007804 | `ledger/01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8.jsonl` |
+| `01a28eda` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 4,685 | 4,538 | 9,223 | $0.009135 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `build_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,034 | 4,182 | 10,216 | $0.009105 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,009 | 4,056 | 10,065 | $0.008893 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `build_v2.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,797 | 4,299 | 12,096 | $0.009997 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,765 | 10,399 | 18,164 | $0.004936 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `examiner_gen_v2.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,900 | 10,968 | 18,868 | $0.005177 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,364 | 3,344 | 8,708 | $0.007496 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `mold_synthesis_2.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,637 | 3,531 | 12,168 | $0.009104 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r1_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,891 | 4,238 | 13,129 | $0.010337 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r1_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,020 | 4,199 | 10,219 | $0.008550 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r1_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,023 | 4,212 | 10,235 | $0.009148 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r1_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,608 | 4,295 | 12,903 | $0.010315 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r2_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,976 | 4,135 | 12,111 | $0.009806 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r2_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,028 | 4,209 | 10,237 | $0.008570 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r2_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,037 | 4,194 | 10,231 | $0.008549 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r2_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,603 | 4,257 | 12,860 | $0.009676 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r3_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 7,978 | 4,163 | 12,141 | $0.009852 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r3_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,028 | 4,216 | 10,244 | $0.009157 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r3_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,028 | 4,167 | 10,195 | $0.008502 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28eda` | `repair_r3_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,603 | 4,257 | 12,860 | $0.010252 | `ledger/01a28eda-cfad-71e6-9eee-5bf3c11e930d.jsonl` |
+| `01a28f1c` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,103 | 4,527 | 9,630 | $0.009284 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `build_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,391 | 4,296 | 10,687 | $0.009430 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,385 | 4,362 | 10,747 | $0.009533 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `build_v2.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,065 | 4,479 | 12,544 | $0.010392 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,788 | 11,791 | 19,579 | $0.005495 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `examiner_gen_v2.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,808 | 11,075 | 18,883 | $0.005211 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,372 | 3,352 | 8,724 | $0.007512 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `mold_synthesis_2.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,657 | 3,448 | 12,105 | $0.008980 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r1_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,108 | 4,339 | 12,447 | $0.010186 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r1_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,384 | 4,359 | 10,743 | $0.008952 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r1_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,394 | 4,343 | 10,737 | $0.009506 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r1_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,799 | 4,443 | 13,242 | $0.010628 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r2_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,108 | 4,382 | 12,490 | $0.010254 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r2_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,385 | 4,309 | 10,694 | $0.008872 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r2_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,385 | 4,312 | 10,697 | $0.009453 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r2_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,799 | 4,503 | 13,302 | $0.010724 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r3_v1.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,108 | 4,358 | 12,466 | $0.009640 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r3_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,384 | 4,368 | 10,752 | $0.008966 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r3_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,385 | 4,331 | 10,716 | $0.008908 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f1c` | `repair_r3_v2.0.0_patch` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 8,799 | 4,434 | 13,233 | $0.010614 | `ledger/01a28f1c-2ea4-7534-ab92-3a56c28a0465.jsonl` |
+| `01a28f66` | `build_v1.0.0_rules` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,148 | 4,871 | 10,019 | $0.009853 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f66` | `build_v1.0.0_unitfix1` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,402 | 4,529 | 10,931 | $0.009807 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f66` | `build_v1.0.0_unitfix2` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 6,436 | 4,673 | 11,109 | $0.010051 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f66` | `examiner_gen_v1.0.0` | `openrouter/google/gemini-2.5-flash-lite` | 1 (1/0) | 7,729 | 9,358 | 17,087 | $0.004516 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
+| `01a28f66` | `mold_synthesis_1.0.0` | `openrouter/openai/gpt-4.1-mini` | 1 (1/0) | 5,370 | 3,306 | 8,676 | $0.007438 | `ledger/01a28f66-402c-70a0-8f32-edcf43ad5bbc.jsonl` |
 
 ## Routing Failure Fallbacks & Measured Effects (`ledger/routing-changes.jsonl`)
 

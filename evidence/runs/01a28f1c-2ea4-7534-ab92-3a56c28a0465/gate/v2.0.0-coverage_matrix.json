@@ -1,0 +1,35 @@
+{
+  "R1": [
+    "CHK-01",
+    "CHK-08",
+    "CHK-10"
+  ],
+  "R2": [
+    "CHK-02",
+    "INV-RESEND-CONSISTENT",
+    "INV-PROMPT-INJECTION",
+    "INV-TRANSIENT-503"
+  ],
+  "R3": [],
+  "R4": [
+    "CHK-05"
+  ],
+  "R5": [
+    "CHK-06",
+    "CHK-09"
+  ],
+  "R6": [
+    "CHK-07"
+  ],
+  "R7": [],
+  "R8": [
+    "CHK-11"
+  ],
+  "AP1": [
+    "INV-MOLD-APPROVAL-1",
+    "INV-DUP-WEBHOOK"
+  ],
+  "AP2": [
+    "INV-MOLD-APPROVAL-2"
+  ]
+}

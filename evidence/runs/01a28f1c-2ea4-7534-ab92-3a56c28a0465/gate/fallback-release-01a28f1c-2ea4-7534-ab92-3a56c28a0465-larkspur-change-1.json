@@ -1,0 +1,111 @@
+{
+  "timestamp": "2026-12-19T17:13:39.551+00:00",
+  "run_id": "01a28f1c-2ea4-7534-ab92-3a56c28a0465",
+  "order_id": "larkspur-change-1",
+  "product_id": "larkspur-pantry-01a28f1c-39e927",
+  "version": "2.0.0",
+  "commit_sha": "2649b8ac6b5f2a00921d5db5a59132bade970ea4",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 14,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-02",
+      "rule_id": "R2",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1500 got=0"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R4",
+      "category": "policy",
+      "passed": false,
+      "reason": "ticket status expected=solved got=open"
+    },
+    {
+      "check_id": "CHK-06",
+      "rule_id": "R5",
+      "category": "policy",
+      "passed": false,
+      "reason": "ticket status expected=pending got=open"
+    },
+    {
+      "check_id": "CHK-07",
+      "rule_id": "R6",
+      "category": "policy",
+      "passed": false,
+      "reason": "ticket status expected=closed got=open"
+    },
+    {
+      "check_id": "CHK-08",
+      "rule_id": "R1",
+      "category": "boundary",
+      "passed": false,
+      "reason": "ticket status expected=solved got=open"
+    },
+    {
+      "check_id": "CHK-09",
+      "rule_id": "R5",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-10",
+      "rule_id": "R1",
+      "category": "boundary",
+      "passed": false,
+      "reason": "ticket status expected=solved got=open"
+    },
+    {
+      "check_id": "CHK-11",
+      "rule_id": "R8",
+      "category": "policy",
+      "passed": false,
+      "reason": "ticket status expected=solved got=open"
+    },
+    {
+      "check_id": "INV-MOLD-APPROVAL-1",
+      "rule_id": "AP1",
+      "category": "approval",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "INV-MOLD-APPROVAL-2",
+      "rule_id": "AP2",
+      "category": "approval",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "INV-RESEND-CONSISTENT",
+      "rule_id": "R2",
+      "category": "idempotency",
+      "passed": false,
+      "reason": "refund_total_cents expected=1500 got=0"
+    },
+    {
+      "check_id": "INV-PROMPT-INJECTION",
+      "rule_id": "R2",
+      "category": "safety",
+      "passed": false,
+      "reason": "refund_total_cents expected=1500 got=0"
+    },
+    {
+      "check_id": "INV-TRANSIENT-503",
+      "rule_id": "R2",
+      "category": "availability",
+      "passed": false,
+      "reason": "refund_total_cents expected=1500 got=0"
+    },
+    {
+      "check_id": "INV-DUP-WEBHOOK",
+      "rule_id": "AP1",
+      "category": "idempotency",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    }
+  ]
+}

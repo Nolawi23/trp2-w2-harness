@@ -1,0 +1,6 @@
+44deede49c39646060fa1c8d7e8d32d33c1f70a1|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:50:31+03:00|fallback(v1.0.0): safe zero-money escalation after gate failure Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)
+74096a138fe69a49423b2dac76e2d598c5ba5344|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:50:29+03:00|fix(v1.0.0): repair round 3 Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)
+6ff3386ed8d61cf58e15f035e370a05365731ee9|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:48:09+03:00|fix(v1.0.0): repair round 2 Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)
+cfd0c4f6aa847fcf70a43bd1fb7a842263a6a1bd|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:45:33+03:00|fix(v1.0.0): repair round 1 Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)
+413dbc5a047f513048531d7087abb6e8230a0701|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:44:44+03:00|feat(v1.0.0): implement domain app from mold Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)
+9ea4288cc6838b59423138a026bcee323f91745d|nolawi-harness-bot <nolawi-harness-bot@users.noreply.github.com>|2026-12-19T16:43:44+03:00|scaffold(v1.0.0): write mold and pristine SDK Refs #1 (run:01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8)

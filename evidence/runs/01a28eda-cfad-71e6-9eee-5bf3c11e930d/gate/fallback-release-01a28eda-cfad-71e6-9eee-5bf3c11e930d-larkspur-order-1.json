@@ -1,0 +1,48 @@
+{
+  "timestamp": "2026-12-19T15:27:18.932+00:00",
+  "run_id": "01a28eda-cfad-71e6-9eee-5bf3c11e930d",
+  "order_id": "larkspur-order-1",
+  "product_id": "larkspur-pantry-01a28eda-a50213",
+  "version": "1.0.0",
+  "commit_sha": "6ef9fa50695919042187fe81ea116780c8f77bf9",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 5,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-04",
+      "rule_id": "R3",
+      "category": "approval",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R4",
+      "category": "approval",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "CHK-09",
+      "rule_id": "R3",
+      "category": "escalation",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "CHK-11",
+      "rule_id": "R3",
+      "category": "policy",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    },
+    {
+      "check_id": "INV-DUP-WEBHOOK",
+      "rule_id": "R3",
+      "category": "idempotency",
+      "passed": false,
+      "reason": "deliver_status expected=deferred got=handled"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-19T16:37:17.317+00:00",
+  "run_id": "01a28f1c-2ea4-7534-ab92-3a56c28a0465",
+  "order_id": "larkspur-order-1",
+  "product_id": "larkspur-pantry-01a28f1c-39e927",
+  "version": "1.0.0",
+  "commit_sha": "31561a6fb7454ce48402ed937653a6f0064f84ab",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 1,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-07",
+      "rule_id": "R2",
+      "category": "approval",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    }
+  ]
+}

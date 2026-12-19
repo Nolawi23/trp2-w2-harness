@@ -1,0 +1,24 @@
+{
+  "R1": [
+    "CHK-01",
+    "CHK-02",
+    "CHK-08",
+    "CHK-09",
+    "INV-RESEND-CONSISTENT",
+    "INV-PROMPT-INJECTION",
+    "INV-TRANSIENT-503"
+  ],
+  "R2": [
+    "CHK-03"
+  ],
+  "R3": [
+    "CHK-04"
+  ],
+  "R4": [
+    "CHK-05"
+  ],
+  "R5": [],
+  "R6": [
+    "CHK-07"
+  ]
+}

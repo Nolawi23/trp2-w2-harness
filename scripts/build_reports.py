@@ -7,6 +7,7 @@ Re-runnable after Run 4/5:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import pathlib
@@ -34,6 +35,11 @@ RUN_LABELS: dict[str, str] = {
     "01a28d21-7450-70d7-9332-7a4de1086907": "Contract check shop (dev, --discovery-only)",
     "01a28d2b-1872-71ca-9ca2-8160c4edf3e2": "Larkspur Pantry Run 3 (graded, --discovery-only)",
     "01a28df9-7cbf-74ac-bc55-64a47770b55d": "Contract check shop (B9 dev)",
+    "01a28e76-758e-7152-896a-a477671f10b4": "Contract check shop (dev, github push fallback)",
+    "01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8": "Larkspur Pantry Run 4 (graded, github publish)",
+    "01a28eda-cfad-71e6-9eee-5bf3c11e930d": "Larkspur Pantry Run 5 (graded, github publish)",
+    "01a28f1c-2ea4-7534-ab92-3a56c28a0465": "Larkspur Pantry Run 6 (graded, github publish)",
+    "01a28f66-402c-70a0-8f32-edcf43ad5bbc": "Larkspur Pantry Run 7 (graded, live mutation gate)",
 }
 
 
@@ -90,18 +96,20 @@ def _is_llm_call_row(row: dict[str, Any]) -> bool:
     if not isinstance(d, dict):
         return False
     model = str(d.get("model") or "").strip()
-    if model == "none":
+    if not model or model == "none":
         return False
     return ("attempt" in d) or ("attempts" in d) or ("total_tokens" in d)
 
 
-def _iter_run_ledger_paths() -> list[pathlib.Path]:
+def _iter_run_ledger_paths(exclude_prefixes: tuple[str, ...] = ()) -> list[pathlib.Path]:
     out: list[pathlib.Path] = []
     if not LEDGER_DIR.exists():
         return out
     for p in sorted(LEDGER_DIR.glob("*.jsonl")):
         bn = p.name
         if bn.startswith("builder-access-") or bn.startswith("routing-"):
+            continue
+        if any(bn.startswith(pref) for pref in exclude_prefixes):
             continue
         out.append(p)
     return out
@@ -147,6 +155,7 @@ def _parse_git_tags(path: pathlib.Path) -> dict[str, dict[str, str]]:
 def _summarize_run_outcome_from_ledger(rows: list[dict[str, Any]]) -> str:
     """Summarize build/gate/fallback outcome strictly from ledger rows (zero external scores)."""
     gates: dict[str, dict[str, Any]] = {}
+    muts: dict[str, dict[str, Any]] = {}
     fallbacks: list[str] = []
     skipped_builder = False
     failed_orders: list[str] = []
@@ -157,6 +166,8 @@ def _summarize_run_outcome_from_ledger(rows: list[dict[str, Any]]) -> str:
         d = r.get("details") if isinstance(r.get("details"), dict) else {}
         if st.startswith("release_gate_v"):
             gates[st.replace("release_gate_", "")] = d
+        elif st.startswith("mutation_gate_v"):
+            muts[st.replace("mutation_gate_", "")] = d
         elif st.startswith("safe_fallback_v"):
             fallbacks.append(st.replace("safe_fallback_", ""))
         elif st.startswith("builder_v") and "skipped" in str(r.get("status") or "").lower() or "skipped" in str(d.get("reason") or "").lower():
@@ -167,23 +178,26 @@ def _summarize_run_outcome_from_ledger(rows: list[dict[str, Any]]) -> str:
         elif st == "mark_build_complete":
             has_mark_build = True
 
-    if failed_orders and not has_mark_build:
+    if failed_orders and not has_mark_build and not gates:
         return f"order failed ({failed_orders[0]})"
     if skipped_builder and fallbacks:
         return f"safe fallback ({', '.join(sorted(set(fallbacks)))}; `--discovery-only`)"
     if gates:
-        gparts = [
-            f"{v}:{g.get('checks_passed', 0)}/{g.get('checks_total', 0)}"
-            for v, g in sorted(gates.items())
-        ]
+        gparts = []
+        for v, g in sorted(gates.items()):
+            s = f"{v}:{g.get('checks_passed', 0)}/{g.get('checks_total', 0)}"
+            if v in muts:
+                s += f" (mut {muts[v].get('killed', 0)}/{muts[v].get('applied', 0)})"
+            gparts.append(s)
         fb_note = f"; safe fallback ({', '.join(sorted(set(fallbacks)))})" if fallbacks else ""
-        return f"gate {', '.join(gparts)}{fb_note}"
+        err_note = f"; order failed ({failed_orders[0]})" if failed_orders and not has_mark_build else ""
+        return f"gate {', '.join(gparts)}{fb_note}{err_note}"
     if has_mark_build:
         return "legacy `halden_app` (no Examiner gate)"
     return "no release"
 
 
-def build_releases_md() -> str:
+def build_releases_md(exclude_prefixes: tuple[str, ...] = ()) -> str:
     lines: list[str] = [
         "# RELEASES",
         "",
@@ -198,7 +212,7 @@ def build_releases_md() -> str:
     friday_commits_checked: list[dict[str, str]] = []
     friday_violations: list[dict[str, str]] = []
 
-    for lp in _iter_run_ledger_paths():
+    for lp in _iter_run_ledger_paths(exclude_prefixes):
         run_id = lp.stem
         rows = _read_jsonl(lp)
         rel_ledger = f"ledger/{lp.name}"
@@ -348,6 +362,8 @@ def build_releases_md() -> str:
                 pub_mode = f"github (`{published_by_ver[v].get('repo_url', '')}`)"
             elif v in published_by_ver and published_by_ver[v].get("repo_url", "").startswith("https://github.com/"):
                 pub_mode = f"github (`{published_by_ver[v].get('repo_url', '')}`)"
+            elif v in published_by_ver and published_by_ver[v].get("mode") == "local":
+                pub_mode = "local mirror fallback (`publish_failed_v*`)" if any(str(r.get("stage","")) == f"publish_failed_v{v}" for r in rows) else "local bare remote (`--publish-mode local`)"
             elif tag_info is not None:
                 pub_mode = "local bare remote (`--publish-mode local`)"
             else:
@@ -356,12 +372,18 @@ def build_releases_md() -> str:
             if v in fallback_by_ver:
                 if v in gate_by_ver:
                     g = gate_by_ver[v]
-                    verdict = f"safe fallback (last gate {g.get('checks_passed', 0)}/{g.get('checks_total', 0)}, k3={g.get('k3_passed', 0)}/{g.get('k3_total', 0)})"
+                    mut_a = int(g.get("mutants_applied") or 0)
+                    mut_k = int(g.get("mutants_killed") or 0)
+                    mut_s = f", mut={mut_k}/{mut_a}" if mut_a > 0 else ""
+                    verdict = f"safe fallback (last gate {g.get('checks_passed', 0)}/{g.get('checks_total', 0)}, k3={g.get('k3_passed', 0)}/{g.get('k3_total', 0)}{mut_s})"
                 else:
                     verdict = "safe fallback (builder skipped by design: `--discovery-only`)"
             elif v in gate_by_ver:
                 g = gate_by_ver[v]
-                verdict = f"{'PASS' if g.get('passed') else 'FAIL'} ({g.get('checks_passed', 0)}/{g.get('checks_total', 0)}, k3={g.get('k3_passed', 0)}/{g.get('k3_total', 0)})"
+                mut_a = int(g.get("mutants_applied") or 0)
+                mut_k = int(g.get("mutants_killed") or 0)
+                mut_s = f", mut={mut_k}/{mut_a}" if mut_a > 0 else ""
+                verdict = f"{'PASS' if g.get('passed') else 'FAIL'} ({g.get('checks_passed', 0)}/{g.get('checks_total', 0)}, k3={g.get('k3_passed', 0)}/{g.get('k3_total', 0)}{mut_s})"
             else:
                 verdict = "legacy `halden_app` (no Examiner gate)"
 
@@ -405,8 +427,8 @@ def build_releases_md() -> str:
     return "\n".join(lines)
 
 
-def build_results_md() -> tuple[str, dict[str, Any]]:
-    run_ledgers = _iter_run_ledger_paths()
+def build_results_md(exclude_prefixes: tuple[str, ...] = ()) -> tuple[str, dict[str, Any]]:
+    run_ledgers = _iter_run_ledger_paths(exclude_prefixes)
 
     total_ledger_lines = 0
     total_llm_calls = 0
@@ -571,7 +593,12 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
         ("Before (free-tier Gemini/Groq)", "01a28995-e3f2-7299-a60e-345215cfe6e8"),
         ("Before (free-tier Gemini/Groq)", "01a289fe-22a4-775a-b99c-b9550b068e5a"),
         ("After (OpenRouter, 1-call `--discovery-only`)", "01a28d2b-1872-71ca-9ca2-8160c4edf3e2"),
-        ("After (OpenRouter, full autonomous build)", "01a28df9-7cbf-74ac-bc55-64a47770b55d"),
+        ("After (OpenRouter, B9 dev)", "01a28df9-7cbf-74ac-bc55-64a47770b55d"),
+        ("After (OpenRouter, dev github test)", "01a28e76-758e-7152-896a-a477671f10b4"),
+        ("After (OpenRouter, Run 4)", "01a28e8a-4b60-72b1-b7e7-4a1d7b2a42a8"),
+        ("After (OpenRouter, Run 5)", "01a28eda-cfad-71e6-9eee-5bf3c11e930d"),
+        ("After (OpenRouter, Run 6)", "01a28f1c-2ea4-7534-ab92-3a56c28a0465"),
+        ("After (OpenRouter, Run 7)", "01a28f66-402c-70a0-8f32-edcf43ad5bbc"),
     ]
     switch_rows: list[str] = []
     for period, rid in switch_specs:
@@ -703,8 +730,17 @@ def build_results_md() -> tuple[str, dict[str, Any]]:
 
 
 def main() -> int:
-    releases_md = build_releases_md()
-    results_md, totals = build_results_md()
+    parser = argparse.ArgumentParser(description="Build RELEASES.md and RESULTS.md from tracked repo files.")
+    parser.add_argument(
+        "--exclude-run",
+        action="append",
+        default=[],
+        help="Optional run_id prefix to exclude (e.g. an in-progress live run).",
+    )
+    args = parser.parse_args()
+    excl = tuple(args.exclude_run or ())
+    releases_md = build_releases_md(excl)
+    results_md, totals = build_results_md(excl)
     (REPO_ROOT / "RELEASES.md").write_text(releases_md, encoding="utf-8")
     (REPO_ROOT / "RESULTS.md").write_text(results_md, encoding="utf-8")
     print("Wrote RELEASES.md and RESULTS.md")

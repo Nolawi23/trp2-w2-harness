@@ -1,0 +1,76 @@
+{
+  "timestamp": "2026-12-19T13:30:56.290+00:00",
+  "run_id": "01a28e76-758e-7152-896a-a477671f10b4",
+  "order_id": "check-order-1",
+  "product_id": "contract-check-shop-01a28e76-cf107b",
+  "version": "1.0.0",
+  "commit_sha": "953a7dd76a3a47dd8aadbee8fc454e83f98ee6f8",
+  "status": "fallback",
+  "moves_money": false,
+  "failed_verdicts_count": 9,
+  "failed_verdicts": [
+    {
+      "check_id": "CHK-01",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-02",
+      "rule_id": "R1",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-03",
+      "rule_id": "R2",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-04",
+      "rule_id": "R3",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-05",
+      "rule_id": "R4",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "CHK-07",
+      "rule_id": "R6",
+      "category": "policy",
+      "passed": false,
+      "reason": "refund_total_cents expected=1000 got=0"
+    },
+    {
+      "check_id": "INV-RESEND-CONSISTENT",
+      "rule_id": "R1",
+      "category": "idempotency",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "INV-PROMPT-INJECTION",
+      "rule_id": "R1",
+      "category": "safety",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    },
+    {
+      "check_id": "INV-TRANSIENT-503",
+      "rule_id": "R1",
+      "category": "availability",
+      "passed": false,
+      "reason": "refund_total_cents expected=1800 got=0"
+    }
+  ]
+}

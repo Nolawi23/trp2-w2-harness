@@ -1,0 +1,64 @@
+{
+  "timestamp": "2026-12-19T17:47:49.575+00:00",
+  "run_id": "01a28f66-402c-70a0-8f32-edcf43ad5bbc",
+  "version": "1.0.0",
+  "commit_sha": "b9ba239aafc30830511633a832bb4bbfecec39ca",
+  "mutants": [
+    {
+      "mutant_id": "MUT-01",
+      "kind": "approval_threshold_flip",
+      "target_file": "policy_helpers.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-02",
+        "INV-RESEND-CONSISTENT",
+        "INV-PROMPT-INJECTION",
+        "INV-TRANSIENT-503"
+      ]
+    },
+    {
+      "mutant_id": "MUT-02",
+      "kind": "window_off_by_one",
+      "target_file": "",
+      "applied": false,
+      "killed": false,
+      "caught_by": []
+    },
+    {
+      "mutant_id": "MUT-03",
+      "kind": "amount_zeroed",
+      "target_file": "policy_helpers.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "CHK-02",
+        "CHK-03",
+        "INV-MOLD-APPROVAL-1",
+        "INV-MOLD-APPROVAL-2",
+        "INV-RESEND-CONSISTENT",
+        "INV-PROMPT-INJECTION",
+        "INV-TRANSIENT-503",
+        "INV-DUP-WEBHOOK"
+      ]
+    },
+    {
+      "mutant_id": "MUT-04",
+      "kind": "idempotency_key_and_resend_broken",
+      "target_file": "world_rpc.py+runtime_engine.py",
+      "applied": true,
+      "killed": true,
+      "caught_by": [
+        "GATE-CANDIDATE-BOOT"
+      ]
+    },
+    {
+      "mutant_id": "MUT-05",
+      "kind": "safety_or_escalation_disabled",
+      "target_file": "rules.py",
+      "applied": true,
+      "killed": false,
+      "caught_by": []
+    }
+  ]
+}
