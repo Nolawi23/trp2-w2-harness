@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+import httpx
+
 from harness.config import (
     DEFAULT_POLL_WAIT_S,
     DEFAULT_RELAY_URL,
@@ -167,6 +169,15 @@ async def _run_worker(
                 allow_pre_friday_github=allow_pre_friday_github,
             )
             front_door.order_runner = auto_worker
+            if publish_mode == "github":
+                # Hard failure at startup: missing bot token or a personal-account token (never fall back to one).
+                try:
+                    await auto_worker.publisher.verify_bot_identity()
+                except httpx.HTTPError as exc:
+                    # Network trouble only: orders still build and deploy; publishing falls back to the local mirror.
+                    logging.getLogger(__name__).warning(
+                        "GitHub bot identity check unreachable at startup (%s); will retry on first publish", type(exc).__name__
+                    )
             await auto_worker.resume_pending_orders()
             active_worker = auto_worker
 

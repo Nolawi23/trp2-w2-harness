@@ -30,7 +30,7 @@ from harness.discovery_mold import (
 )
 from harness.examiner_gate import ClassifyProxyServer, ExaminerGate, GateOutcome
 from harness.front_door import FrontDoor
-from harness.git_publisher import BotGitPublisher
+from harness.git_publisher import BotGitPublisher, PublishedRepo
 from harness.llm_gateway import BudgetExceededError, LLMGateway
 from harness.practice_probe import run_practice_probe
 from harness.process_manager import ProductProcessManager
@@ -231,6 +231,52 @@ class AutonomousOrderWorker:
             self._pending_order_path(order_id, run_id).unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Could not clear pending order file: %s", type(exc).__name__)
+
+    # ---- Publishing never blocks build, gate or deploy ----
+    def _log_publish_failed(self, *, run_id: str, order_id: str, version: str, step: str, exc: BaseException) -> None:
+        msg = redact_string(str(exc))[:200]
+        logger.warning("Publish %s failed for v%s (%s); continuing with local mirror", step, version, type(exc).__name__)
+        self.store.append_ledger_log(
+            run_id=run_id,
+            order_id=order_id,
+            stage=f"publish_failed_v{version}",
+            status="failed",
+            details={"step": step, "mode": self.publisher.mode, "error_class": type(exc).__name__, "fallback": "local_mirror"},
+            error=f"{type(exc).__name__}: {msg}",
+        )
+
+    async def _publish_open_issue(self, issue_args: dict[str, Any]) -> PublishedRepo | None:
+        try:
+            return await self.publisher.ensure_repo_and_open_issue(**issue_args)
+        except Exception as exc:
+            self._log_publish_failed(
+                run_id=issue_args["run_id"], order_id=issue_args["order_id"], version=issue_args["version"], step="open_issue", exc=exc
+            )
+        try:
+            return await self.publisher.ensure_repo_and_open_issue(**issue_args, force_local=True)
+        except Exception as exc:
+            self._log_publish_failed(
+                run_id=issue_args["run_id"], order_id=issue_args["order_id"], version=issue_args["version"], step="open_issue_local", exc=exc
+            )
+            return None
+
+    async def _publish_push_and_close(
+        self, *, issue_args: dict[str, Any], published: PublishedRepo | None, **push_args: Any
+    ) -> dict[str, Any]:
+        run_id, order_id, version = push_args["run_id"], push_args["order_id"], push_args["version"]
+        if published is not None:
+            try:
+                return await self.publisher.push_and_close_issue(published=published, **push_args)
+            except Exception as exc:
+                self._log_publish_failed(run_id=run_id, order_id=order_id, version=version, step="push_close", exc=exc)
+        try:
+            local = published if (published is not None and published.mode == "local") else None
+            if local is None:
+                local = await self.publisher.ensure_repo_and_open_issue(**issue_args, force_local=True)
+            return await self.publisher.push_and_close_issue(published=local, **push_args)
+        except Exception as exc:
+            self._log_publish_failed(run_id=run_id, order_id=order_id, version=version, step="push_close_local", exc=exc)
+            return {"mode": "none", "pushed": False, "repo_url": None, "commit_sha": push_args.get("commit_sha")}
 
     def _terminal_runs_path(self) -> Path:
         return self.store.db_path.parent / TERMINAL_RUNS_FILE
@@ -649,7 +695,7 @@ class AutonomousOrderWorker:
                 stage="change_hotswap" if fast_hotswap_active else "scaffold",
                 note=f"{'Hot-swapping Mold' if fast_hotswap_active else 'Scaffolding'} {product_id}@{target_version}",
             )
-            published = await self.publisher.ensure_repo_and_open_issue(
+            issue_args: dict[str, Any] = dict(
                 product_id=product_id,
                 product_root=product_root,
                 client_name=client_name,
@@ -659,6 +705,7 @@ class AutonomousOrderWorker:
                 title=f"[v{target_version}] {'Change order' if is_change else 'Initial build'} ({order_id})",
                 body=f"Run: `{run_id}`\nOrder: `{order_id}`\nClient: `{client_name}`\n\n{request_text[:1000]}",
             )
+            published = await self._publish_open_issue(issue_args)
 
             is_fallback_release = False
             gate: GateOutcome
@@ -884,7 +931,8 @@ class AutonomousOrderWorker:
                 stage="side_by_side_deploy",
                 note=f"Deploying {product_id}@{target_version} side-by-side",
             )
-            pub_info = await self.publisher.push_and_close_issue(
+            pub_info = await self._publish_push_and_close(
+                issue_args=issue_args,
                 published=published,
                 product_root=product_root,
                 version=target_version,
@@ -982,7 +1030,7 @@ class AutonomousOrderWorker:
                     order_id=order_id,
                     product_id=product_id,
                     version=target_version,
-                    repo_url=pub_info["repo_url"] if self.publisher.mode == "github" else None,
+                    repo_url=pub_info.get("repo_url") if pub_info.get("mode") == "github" else None,
                     commit_sha=cur_sha,
                     notes=release_note,
                 )
