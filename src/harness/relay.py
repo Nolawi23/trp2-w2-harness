@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from harness.backoff import backoff_delay
+
 from harness.config import HarnessConfig
 from harness.front_door import FrontDoor, FrontDoorError
 from harness.mcp_client import DEFAULT_MCP_TIMEOUT, MCPError, MCPHttpClient
@@ -405,7 +407,8 @@ class RelayWorker:
             args["output"] = sanitize_relay_output({} if output is None else output)
 
         reply_result: Any = None
-        for attempt, delay in enumerate((0.5, 1.0, 2.0, 4.0, 0.0), start=1):
+        for attempt in range(1, 6):
+            delay = backoff_delay(attempt, base_s=0.5) if attempt < 5 else 0.0
             try:
                 reply_result = await self.relay_client.call_tool(
                     "endpoint_reply",
@@ -461,11 +464,13 @@ class RelayWorker:
         return await self.relay_client.call_tool("run_webhook_send", args, retry_on_404=True)
 
     async def _poll_worker(self, worker_idx: int) -> None:
-        backoff_s = 1.0
+        fail_count = 0
+        backoff_s = backoff_delay(1)
         while not self._stop_event.is_set():
             try:
                 await self.poll_once()
-                backoff_s = 1.0
+                fail_count = 0
+                backoff_s = backoff_delay(1)
             except asyncio.CancelledError:
                 break
             except (httpx.HTTPError, MCPError) as exc:
@@ -488,7 +493,8 @@ class RelayWorker:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
                 except asyncio.TimeoutError:
                     pass
-                backoff_s = min(backoff_s * 2.0, 10.0)
+                fail_count += 1
+                backoff_s = backoff_delay(fail_count + 1)
             except Exception as exc:
                 logger.exception(
                     "Unexpected error in Relay poll worker %d: %s",
@@ -499,11 +505,13 @@ class RelayWorker:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
                 except asyncio.TimeoutError:
                     pass
-                backoff_s = min(backoff_s * 2.0, 10.0)
+                fail_count += 1
+                backoff_s = backoff_delay(fail_count + 1)
 
     async def run_forever(self) -> None:
         """Run up to poll_concurrency (max 4) concurrent Relay poll loops until stopped."""
-        init_backoff = 1.0
+        init_attempt = 1
+        init_backoff = backoff_delay(init_attempt)
         while not self._stop_event.is_set():
             try:
                 await self.discover_relay_tools()
@@ -518,7 +526,8 @@ class RelayWorker:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=init_backoff)
                 except asyncio.TimeoutError:
                     pass
-                init_backoff = min(init_backoff * 2.0, 10.0)
+                init_attempt += 1
+                init_backoff = backoff_delay(init_attempt)
         if self._stop_event.is_set():
             await self.aclose()
             return

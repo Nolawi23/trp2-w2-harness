@@ -13,10 +13,11 @@ HARNESS_VERSION = "0.1.0"
 REGISTERED_HARNESSES: tuple[str, ...] = ("deterministic-scaffolder", "builtin-coder")
 DEFAULT_MODELS: tuple[str, ...] = (
     "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash",
-    "gemini-3.1-flash-lite",
+    "openai/gpt-4.1-nano",
+    "google/gemini-2.5-flash-lite",
+    "qwen/qwen3-coder",
     "openai/gpt-oss-120b",
-    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 )
 DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay"
 

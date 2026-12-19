@@ -25,6 +25,8 @@ class ProductContext:
     mold: dict[str, Any]
     world: WorldRPC
     state: ProductStateClient
+    classify_url: str | None = None
+    classify_secret: str | None = None
 
     def make_idempotency_key(self, operation: str, entity_id: str, sub_id: str | None = None) -> str:
         return make_idempotency_key(self.product_id, operation, entity_id, sub_id)
@@ -136,6 +138,8 @@ async def run_product_server(policy: dict[str, Any]) -> None:
         mold=mold,
         world=world,
         state=state,
+        classify_url=policy.get("classify_url"),
+        classify_secret=policy.get("classify_secret"),
     )
 
     in_flight = 0
@@ -194,6 +198,15 @@ async def run_product_server(policy: dict[str, Any]) -> None:
                     if not isinstance(res, dict):
                         res = {"ok": True, "processed": True}
                     writer.write(_build_http_response(200, "OK", res))
+                elif method == "POST" and path == "/reload_mold":
+                    new_mold = payload.get("mold")
+                    if isinstance(new_mold, dict):
+                        ctx.mold = new_mold
+                        if payload.get("version"):
+                            ctx.version = str(payload["version"])
+                        writer.write(_build_http_response(200, "OK", {"ok": True, "version": ctx.version}))
+                    else:
+                        writer.write(_build_http_response(400, "Bad Request", {"ok": False, "error": "missing mold"}))
                 else:
                     writer.write(_build_http_response(404, "Not Found", {"ok": False, "error": "not_found"}))
             except Exception as exc:

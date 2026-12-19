@@ -191,6 +191,33 @@ class ProductStateClient:
                 (status, now, self.run_id, approval_id),
             )
 
+    def claim_approval_execution(self, approval_id: str) -> bool:
+        """Atomically claim a pending approval so duplicate/concurrent webhooks execute AT MOST ONCE."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'executing'
+                WHERE run_id = ? AND approval_id = ? AND status IN ('pending', 'intent_pending')
+                """,
+                (self.run_id, approval_id),
+            )
+            return cur.rowcount == 1
+
+    def record_webhook_seen(self, webhook_id: str) -> bool:
+        """Return True if webhook_id is new (first time seen), False if duplicate."""
+        key = f"wh_seen:{webhook_id}"
+        now = _utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO product_kv (product_id, key, value_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (self.product_id, key, "true", now),
+            )
+            return cur.rowcount == 1
+
     @staticmethod
     def _row_to_approval(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -294,3 +321,11 @@ class ProductStateClient:
                 (self.product_id, key),
             ).fetchone()
             return json.loads(row["value_json"]) if row else None
+
+    def list_kv_prefix(self, prefix: str) -> list[tuple[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value_json FROM product_kv WHERE product_id = ? AND key LIKE ? ORDER BY key ASC",
+                (self.product_id, f"{prefix}%"),
+            ).fetchall()
+            return [(str(r["key"]), json.loads(r["value_json"])) for r in rows]

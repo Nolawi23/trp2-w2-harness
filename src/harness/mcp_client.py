@@ -9,13 +9,15 @@ from typing import Any
 
 import httpx
 
+from harness.backoff import backoff_delay, parse_retry_after
+
 from harness.config import HARNESS_NAME, HARNESS_VERSION
 from harness.redaction import redact_string
 
 logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-DEFAULT_MCP_TIMEOUT = httpx.Timeout(connect=20.0, read=45.0, write=15.0, pool=15.0)
+DEFAULT_MCP_TIMEOUT = httpx.Timeout(connect=20.0, read=30.0, write=15.0, pool=15.0)
 
 
 class MCPError(RuntimeError):
@@ -235,9 +237,10 @@ class MCPHttpClient:
         tool_name = str((payload.get("params") or {}).get("name") or "")
         # Long-poll endpoint_inbox_next is retried by RelayWorker._poll_worker itself;
         # all other RPCs (initialize, tools/list, world calls, endpoint_reply) retry transient 5xx/network hiccups.
-        delays: tuple[float, ...] = (0.0,) if tool_name == "endpoint_inbox_next" else (0.5, 1.5, 3.0, 6.0, 0.0)
+        max_attempts = 1 if tool_name == "endpoint_inbox_next" else 5
         response: httpx.Response | None = None
-        for attempt, delay in enumerate(delays, start=1):
+        for attempt in range(1, max_attempts + 1):
+            delay = backoff_delay(attempt) if attempt < max_attempts else 0.0
             try:
                 response = await self._client.post(
                     self.url,
@@ -257,7 +260,8 @@ class MCPHttpClient:
                     await asyncio.sleep(delay)
                     continue
                 raise
-            if response.status_code in (502, 503, 504) and delay > 0:
+            if response.status_code in (429, 502, 503, 504) and delay > 0:
+                delay = backoff_delay(attempt, retry_after_s=parse_retry_after(response.headers.get("retry-after")))
                 logger.warning(
                     "MCP transient HTTP %d on %s/%s (attempt %d, retry in %.1fs)",
                     response.status_code,

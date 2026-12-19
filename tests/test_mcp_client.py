@@ -17,7 +17,7 @@ from harness.mcp_client import (
 
 def test_default_timeout_prevents_5s_read_timeout() -> None:
     assert DEFAULT_MCP_TIMEOUT.connect == 20.0
-    assert DEFAULT_MCP_TIMEOUT.read == 45.0
+    assert DEFAULT_MCP_TIMEOUT.read == 30.0  # Sim Hours tip: ~30 s per world call, then retry
     assert DEFAULT_MCP_TIMEOUT.write == 15.0
     assert DEFAULT_MCP_TIMEOUT.pool == 15.0
 

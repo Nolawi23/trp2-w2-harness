@@ -212,7 +212,7 @@ def test_llm_gateway_openrouter_routing_reasoning_guard_and_503_demotion() -> No
             b_specs = gw.resolve_stage_specs("builder")
             e_specs = gw.resolve_stage_specs("examiner")
             assert b_specs[0] == ("openrouter", "openai/gpt-4.1-mini")
-            assert e_specs[0] == ("openrouter", "google/gemini-2.5-flash")
+            assert e_specs[0] == ("openrouter", "google/gemini-2.5-flash-lite")
 
             # Verify non-reasoning model does NOT receive 'reasoning' field
             parsed, resp = await gw.complete_json(
@@ -226,9 +226,9 @@ def test_llm_gateway_openrouter_routing_reasoning_guard_and_503_demotion() -> No
             assert "reasoning" not in seen_bodies[0]
 
             # Verify 503 demotion moves failing model behind healthy one
-            gw._degraded_503[("openrouter", "google/gemini-2.5-flash")] = 2
+            gw._degraded_503[("openrouter", "google/gemini-2.5-flash-lite")] = 2
             reordered = gw.resolve_stage_specs("examiner")
-            assert reordered[-1] == ("openrouter", "google/gemini-2.5-flash")
+            assert reordered[-1] == ("openrouter", "google/gemini-2.5-flash-lite")
         finally:
             await gw.aclose()
 

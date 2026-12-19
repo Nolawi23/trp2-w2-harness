@@ -10,7 +10,10 @@ SDK_TEMPLATE_DIR = Path(__file__).resolve().parent / "product_sdk"
 
 SDK_FILES: tuple[str, ...] = (
     "__init__.py",
+    "classifier.py",
+    "policy_helpers.py",
     "prompt_guard.py",
+    "runtime_engine.py",
     "server.py",
     "state_client.py",
     "world_rpc.py",

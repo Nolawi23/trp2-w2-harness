@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--question-bank",
         type=Path,
         default=None,
-        help="Optional path to prioritized YAML question bank for discovery (e.g. src/harness/larkspur_questions.yaml).",
+        help="Optional path to prioritized YAML question bank for discovery (e.g. path/to/questions.yaml).",
     )
     return parser
 

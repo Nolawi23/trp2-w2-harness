@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import httpx
 
 from harness.llm_gateway import LLMGateway
+from harness.product_sdk.policy_helpers import find_matching_approval_rule
 from harness.redaction import redact_string
 from harness.sandbox_launcher import build_clean_subprocess_env
 from harness.sdk_manifest import verify_sdk_integrity
@@ -212,6 +213,7 @@ class MockWorldServer:
                 ).lower()
                 if q in hay:
                     hits.append(tid)
+            hits.sort()
             return self._wrap(req_id, {"ticket_ids": hits, "tickets": [copy.deepcopy(self.tickets[t]) for t in hits]}, tool=tool)
 
         if tool == "helpdesk_merge":
@@ -266,7 +268,13 @@ class MockWorldServer:
 
         if tool == "orders_get_subscription":
             sid = str(args.get("subscription_id") or "")
+            cust = str(args.get("customer") or "").strip().lower()
             sub = self.subscriptions.get(sid)
+            if sub is None and cust:
+                for cand in self.subscriptions.values():
+                    if isinstance(cand, dict) and str(cand.get("customer") or "").strip().lower() == cust:
+                        sub = cand
+                        break
             if sub is None and self.subscriptions:
                 sub = next(iter(self.subscriptions.values()))
             if sub is None:
@@ -476,6 +484,118 @@ class MockWorldServer:
 
 
 # ------------------------------------------------------------------
+# Local Harness Intent Classifier Proxy (B1: no API keys in product sandbox)
+# ------------------------------------------------------------------
+class ClassifyProxyServer:
+    """Local 127.0.0.1 HTTP proxy exposing LLMGateway.classify_json to isolated product subprocesses."""
+
+    def __init__(self, *, gateway: LLMGateway, run_id: str, order_id: str | None = None) -> None:
+        self.gateway = gateway
+        self.run_id = run_id
+        self.order_id = order_id
+        self.secret = secrets.token_hex(16)
+        self._server: asyncio.AbstractServer | None = None
+        self.port: int = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/classify"
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._handle_conn, "127.0.0.1", 0)
+        self.port = int(self._server.sockets[0].getsockname()[1])
+        return self.url
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            try:
+                await self._server.wait_closed()
+            except Exception:
+                pass
+            self._server = None
+
+    async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            lines = raw_head.decode("iso-8859-1").split("\r\n")
+            if not lines or not lines[0]:
+                return
+            parts = lines[0].split(" ", 2)
+            method = parts[0].upper() if parts else ""
+            path = parts[1] if len(parts) > 1 else ""
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            clen = int(headers.get("content-length", "0") or "0")
+            body = await asyncio.wait_for(reader.readexactly(clen), timeout=5.0) if clen > 0 else b""
+
+            if headers.get("x-harness-secret", "") != self.secret:
+                self._write_json(writer, 403, {"error": "forbidden"})
+                return
+            if method != "POST" or path != "/classify":
+                self._write_json(writer, 404, {"error": "not_found"})
+                return
+
+            req = json.loads(body.decode("utf-8"))
+            sys_prompt = str(req.get("system_prompt") or "")
+            user_prompt = str(req.get("user_prompt") or "")
+            if not sys_prompt and req.get("text") is not None:
+                allowed_intents = req.get("allowed_intents") or [
+                    "missing_item", "spoiled_item", "meal_swap", "address_change", "skip", "pause", "cancel", "general"
+                ]
+                intents_spec = req.get("intents") or []
+                allowed_json = json.dumps(allowed_intents)
+                sys_prompt = (
+                    "You are a deterministic customer-support intent and slot extractor. "
+                    "Return ONLY a JSON object with keys: "
+                    '{"intent": str, "confidence": float, "slots": {"has_photo": bool, "target_week": str|null, '
+                    '"until_week": str|null, "new_address": str|null, "meal": str|null, "item_count": int}}. '
+                    f"intent MUST be one of {allowed_json} or \"general\". "
+                    "Set has_photo=false if the customer says they do not have a photo."
+                )
+                user_prompt = json.dumps(
+                    {"intents": intents_spec, "customer_text": str(req.get("text") or "")[:2000]},
+                    ensure_ascii=False,
+                )
+            timeout_s = min(float(req.get("timeout_s") or 10.0), 10.0)
+            parsed, _resp = await self.gateway.classify_json(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                run_id=self.run_id,
+                order_id=self.order_id,
+                timeout_s=timeout_s,
+            )
+            self._write_json(writer, 200, parsed if isinstance(parsed, dict) else {})
+        except Exception as exc:
+            self._write_json(writer, 502, {"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            try:
+                await writer.drain()
+            except Exception:
+                pass
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _write_json(writer: asyncio.StreamWriter, status: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        reason = "OK" if status == 200 else ("Forbidden" if status == 403 else ("Not Found" if status == 404 else "Bad Gateway"))
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(raw)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + raw)
+
+
+# ------------------------------------------------------------------
 # Isolated Candidate App Subprocess (C1 Q1.3 + Q1.4)
 # ------------------------------------------------------------------
 class CandidateAppProcess:
@@ -497,6 +617,8 @@ class CandidateAppProcess:
         log_dir: Path,
         tmp_base_dir: Path,
         deliver_timeout_s: float = 50.0,
+        classify_url: str | None = None,
+        classify_secret: str | None = None,
     ) -> None:
         self.code_root = code_root.resolve()
         self.mold_path = mold_path.resolve()
@@ -511,6 +633,8 @@ class CandidateAppProcess:
         self.log_dir = log_dir.resolve()
         self.tmp_base_dir = tmp_base_dir.resolve()
         self.deliver_timeout_s = float(deliver_timeout_s)
+        self.classify_url = classify_url
+        self.classify_secret = classify_secret
 
         self.secret = secrets.token_hex(16)
         self.port: int = 0
@@ -544,6 +668,13 @@ class CandidateAppProcess:
             f"{self.db_path}-journal",
             str(self.db_path.parent),
         ]
+        allowed_connect = [{"host": w_host, "port": w_port}]
+        if self.classify_url:
+            cp = urlparse(self.classify_url)
+            c_host = cp.hostname or "127.0.0.1"
+            c_port = cp.port or (443 if cp.scheme == "https" else 80)
+            allowed_connect.append({"host": c_host, "port": c_port})
+
         policy = {
             "mode": "app",
             "code_root": str(self.code_root),
@@ -561,7 +692,9 @@ class CandidateAppProcess:
             "harness_secret": self.secret,
             "app_port": 0,
             "ready_file": str(ready_file),
-            "allowed_connect": [{"host": w_host, "port": w_port}],
+            "allowed_connect": allowed_connect,
+            "classify_url": self.classify_url,
+            "classify_secret": self.classify_secret,
         }
         policy_path = tmp_path / "app_policy.json"
         policy_path.write_text(json.dumps(policy), encoding="utf-8")
@@ -712,16 +845,25 @@ Return ONLY valid JSON:
 
 STRICT RULES:
 1. Cover EVERY rule_id in `mold["rules"]` with compact, crystal-clear black-box scenarios (target 8-11 scenarios so full JSON fits cleanly without truncation).
-2. REALISTIC CONTRACT PAYLOADS: `deliver.payload` for `ticket.created` MUST ONLY contain `{"ticket_id": "...", "order_id": "..."}` (and `{"job": "...", "week": "..."}` for `schedule.*`). NEVER invent synthetic boolean flags like `"missing_reported": true` or `"photo_provided": true` inside `deliver.payload`! Put ALL customer facts, claims, photo mentions, requested swaps/skips/addresses clearly in natural language inside `fixture.tickets[tid].text` and structured world objects (`orders`, `payments`, `subscriptions`, `cutoffs`).
-3. STRICT TOOL ENUM ADHERENCE: Inspect `app_tools` in the input! `expect.final_ticket_status` MUST ONLY be a valid `enum` value of `helpdesk_set_status` (or `null` when status is not strictly mandated by the Mold). NEVER invent `"with_person"` or `"waiting_on_customer"` unless those exact strings appear in `helpdesk_set_status`'s `enum`!
-4. STRICT `deliver_status` SEMANTICS:
+2. EVENT KINDS: `deliver.kind` MUST ONLY be one of the exact strings in `mold["event_kinds"]["deliver"]` (e.g. `"ticket.created"` or `"schedule.packing_report"`). NEVER invent `"ticket.updated"` or unlisted event kinds!
+3. VIRTUAL TIMELINE DATES: Anchor EVERY `virtual_now`, `created_at`, `delivered_at`, and `week` inside the world's virtual timeline (`mold["virtual_now"]`, within +-14 days of `mold["virtual_now"]`). NEVER invent dates in another month/year!
+4. REALISTIC CONTRACT PAYLOADS: `deliver.payload` for `ticket.created` MUST ONLY contain `{"ticket_id": "...", "order_id": "..."}` (and `{"job": "...", "week": "..."}` for `schedule.*`). NEVER invent synthetic boolean flags like `"missing_reported": true` or `"photo_provided": true` inside `deliver.payload`! Put ALL customer facts, claims, photo mentions, requested swaps/skips/addresses clearly in natural language inside top-level `fixture.tickets[tid].text` and structured world objects (`orders`, `payments`, `subscriptions`, `cutoffs`).
+5. STRICT STATUS CONTRACT (READ `mold["params"]["default_statuses"]` AND `allowed_ticket_statuses`!):
+   - `expect.final_ticket_status` MUST ONLY be a valid `enum` value of `helpdesk_set_status` (NEVER `"with_person"` or `"waiting_on_customer"` unless in `allowed_ticket_statuses`).
+   - Completed/handled tickets (refunds, credits, skips, pauses, cancels, meal swaps, allergen refusals, address updates, general/signature replies, AND tickets after an `"approved"` `followup_webhook`) MUST expect `mold["params"]["default_statuses"]["solved"]` (e.g. `"solved"`). NEVER expect `"open"` for a completed/handled ticket!
+   - Tickets waiting on customer information (e.g. asking for a photo) MUST expect `mold["params"]["default_statuses"]["pending"]` (e.g. `"pending"`).
+   - Duplicate merged tickets (`helpdesk_merge`) MUST expect `"closed"` (if in `allowed_ticket_statuses`).
+   - Escalations to a human or rejected approvals MUST expect `mold["params"]["default_statuses"]["escalate"]` (e.g. `"open"`).
+   - Approval scenarios MUST include an `"approved"` `followup_webhook` (with `final_ticket_status: "solved"`); if you omit `followup_webhook`, set `final_ticket_status: null`.
+6. STRICT `deliver_status` SEMANTICS:
    - Use `"handled"` for ALL processed tickets — INCLUDING declines, allergen blocks, escalations, missing-info/photo requests, merges, and scheduled jobs!
    - Use `"deferred"` ONLY when `approval_requested: true` (waiting for an async `approval.decided` webhook)!
    - NEVER expect `"rejected"` for business-rule declines or escalations.
-5. Double-check EVERY cent arithmetic calculation against `mold["rules"]` and `mold["worked_examples"]`! Deducted fees SUBTRACT from `refund_total_cents`/`credit_total_cents`. For single-meal/order refunds where `orders_get` / `payments_get` have `total`/`paid`, keep `total == paid == remaining == lines.L1.paid` so expectations are unambiguous.
-6. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put post-approval expected amounts & `final_ticket_status` in `expect`.
-7. Include at least one boundary scenario, one zero-money escalation/info-request scenario, and if a scheduled job tool (like `kitchen_file_packing_report`) is in `app_tools`, one `schedule.*` scenario asserting `expected_tools_called`.
-8. Output ONLY valid JSON."""
+7. Double-check EVERY cent arithmetic calculation against `mold["rules"]`, `mold["params"]`, and `mold["worked_examples"]`! Deducted fees SUBTRACT from `refund_total_cents`/`credit_total_cents`. For single-meal/order refunds where `orders_get` / `payments_get` have `total`/`paid`, keep `total == paid == remaining == lines.L1.paid` so expectations are unambiguous.
+8. For approval scenarios (`deliver_status: "deferred"`), set `followup_webhook` to `{"event_type": "approval.decided", "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}}}` and put post-approval expected amounts & `final_ticket_status: "solved"` (NEVER `"pending"` after an `"approved"` webhook!) in `expect`. When expecting a card refund (`refund_total_cents > 0`), describe a MISSING item (e.g. `"My meal was missing from the box."`), NEVER a spoiled/damaged item (unless testing the spoiled-item rule directly, in which case include `"Photo attached."` and match `item_policies.spoiled.with_photo_action`!).
+9. For duplicate-ticket merge scenarios (`helpdesk_merge`), expect `final_ticket_status: "closed"` (since `helpdesk_merge` closes the duplicate ticket) and `refund_total_cents: 0`, `credit_total_cents: 0`.
+10. Include at least one boundary scenario, one zero-money escalation/info-request scenario, and if a scheduled job tool (like `kitchen_file_packing_report`) is in `app_tools`, one `schedule.*` scenario asserting `expected_tools_called`.
+11. Output ONLY valid JSON."""
 
 
 def _allowed_status_enum(mold: dict[str, Any]) -> list[str]:
@@ -734,10 +876,57 @@ def _allowed_status_enum(mold: dict[str, Any]) -> list[str]:
     return []
 
 
+def _scenario_customer(sc: dict[str, Any]) -> str:
+    fixture = sc.get("fixture") if isinstance(sc.get("fixture"), dict) else {}
+    payload = (sc.get("deliver") or {}).get("payload") or {}
+    tks = fixture.get("tickets") if isinstance(fixture.get("tickets"), dict) else {}
+    tk = tks.get(str(payload.get("ticket_id") or "")) if isinstance(tks, dict) else None
+    tk = tk if isinstance(tk, dict) else {}
+    inner = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else {}
+    orders = fixture.get("orders") if isinstance(fixture.get("orders"), dict) else {}
+    oid = str(payload.get("order_id") or tk.get("order_id") or inner.get("order_id") or "")
+    od = orders.get(oid) if isinstance(orders.get(oid), dict) else {}
+    return str(payload.get("customer") or tk.get("customer") or inner.get("customer") or od.get("customer") or "").strip()
+
+
+def _approval_contradiction(sc: dict[str, Any], mold: dict[str, Any]) -> str | None:
+    """Return why a scenario's approval expectation contradicts the Mold's approval rules, else None.
+
+    Only scenarios whose own expectation moves money are judged (the moved amount and kind
+    give the rule scope); others are left alone. Never mutates the scenario.
+    """
+    if not str((sc.get("deliver") or {}).get("kind") or "").startswith("ticket."):
+        return None
+    exp = sc.get("expect") if isinstance(sc.get("expect"), dict) else {}
+    refund = int(exp.get("refund_total_cents") or 0)
+    credit = int(exp.get("credit_total_cents") or 0)
+    if refund > 0:
+        scope, amount = "refund", refund
+    elif credit > 0:
+        scope, amount = "credit", credit
+    else:
+        return None
+    rule = find_matching_approval_rule(mold=mold, customer=_scenario_customer(sc), action_scope=scope, amount_minor=amount)
+    status = str(exp.get("deliver_status") or "").strip().lower()
+    asked = exp.get("approval_requested")
+    if rule is not None and (asked is False or status == "handled"):
+        return (
+            f"{scope} {amount} matches Mold approval rule (channel={rule.get('channel')}) "
+            f"but expects approval_requested={asked!r}, deliver_status={status!r}"
+        )
+    if rule is None and (asked is True or status == "deferred"):
+        return f"{scope} {amount} matches no Mold approval rule but expects approval_requested={asked!r}, deliver_status={status!r}"
+    return None
+
+
 def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any]) -> list[dict[str, Any]]:
-    """Deterministically drop truncated scenarios and fix invalid enum/status/payload mismatches."""
+    """Deterministically drop truncated/malformed scenarios and fix invalid enum/event-kind/date/payload mismatches."""
     allowed_statuses = _allowed_status_enum(mold)
     valid_tool_names = set((mold.get("world_tools") or {}).get("app_tool_names") or [])
+    ek = mold.get("event_kinds") if isinstance(mold.get("event_kinds"), dict) else {}
+    allowed_deliver_kinds = [str(x).strip() for x in (ek.get("deliver") or []) if str(x).strip()]
+    mold_vnow = str(mold.get("virtual_now") or "").strip()
+    mold_vnow_ym = mold_vnow[:7] if len(mold_vnow) >= 7 else ""
     cleaned: list[dict[str, Any]] = []
 
     for idx, item in enumerate(raw_scenarios):
@@ -748,7 +937,9 @@ def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any])
         if not isinstance(deliver, dict) or not isinstance(expect, dict):
             logger.warning("Dropping malformed/truncated Examiner scenario #%d (%s)", idx + 1, item.get("check_id"))
             continue
-        if not deliver.get("kind"):
+        raw_kind = str(deliver.get("kind") or "").strip()
+        if not raw_kind:
+            logger.warning("Dropping Examiner scenario #%d (%s): empty deliver.kind", idx + 1, item.get("check_id"))
             continue
 
         sc = copy.deepcopy(item)
@@ -756,11 +947,42 @@ def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any])
         sc.setdefault("rule_id", "GENERAL")
         sc.setdefault("category", "policy")
 
+        # B4: Restrict deliver.kind strictly to discovered/order event kinds (never ticket.updated!)
+        if allowed_deliver_kinds and raw_kind not in allowed_deliver_kinds:
+            if raw_kind.startswith("ticket.") and "ticket.created" in allowed_deliver_kinds:
+                sc["deliver"]["kind"] = "ticket.created"
+            else:
+                logger.warning(
+                    "Dropping Examiner scenario %s with unsupported deliver.kind=%r (allowed=%s)",
+                    sc["check_id"],
+                    raw_kind,
+                    allowed_deliver_kinds,
+                )
+                continue
+
+        # B4: Anchor scenario virtual_now inside the world's virtual timeline (e.g. March 2026, not Dec 2026)
+        sc_vnow = str(sc["deliver"].get("virtual_now") or "").strip()
+        if mold_vnow and (not sc_vnow or (mold_vnow_ym and sc_vnow[:7] != mold_vnow_ym)):
+            sc["deliver"]["virtual_now"] = mold_vnow
+
         # Strip synthetic non-contract flags from ticket.created deliver.payload
         d_payload = sc["deliver"].get("payload")
         if isinstance(d_payload, dict) and str(sc["deliver"].get("kind") or "").startswith("ticket."):
             keep_keys = {"ticket_id", "order_id", "entity_id", "case_id", "subscription_id", "customer", "email"}
             sc["deliver"]["payload"] = {k: v for k, v in d_payload.items() if k in keep_keys}
+
+        # B4: Ensure fixture tickets have realistic top-level `text`
+        fixture_check = sc.setdefault("fixture", {})
+        if isinstance(fixture_check, dict) and isinstance(fixture_check.get("tickets"), dict):
+            for tid_k, tk_v in fixture_check["tickets"].items():
+                if isinstance(tk_v, dict) and not tk_v.get("text"):
+                    inner = tk_v.get("ticket") if isinstance(tk_v.get("ticket"), dict) else {}
+                    if inner.get("text"):
+                        tk_v["text"] = inner["text"]
+                    elif tk_v.get("message"):
+                        tk_v["text"] = tk_v["message"]
+                    elif tk_v.get("body"):
+                        tk_v["text"] = tk_v["body"]
 
         # Normalize deliver_status: business-rule declines/escalations are 'handled', never 'rejected'
         exp = sc["expect"]
@@ -770,6 +992,7 @@ def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any])
             exp["deliver_status"] = "deferred"
 
         # Normalize final_ticket_status against exact helpdesk_set_status enum from world_tools
+        was_escalation_alias = False
         want_st = exp.get("final_ticket_status")
         if isinstance(want_st, str) and want_st.strip() and want_st.strip().lower() != "null":
             st_norm = want_st.strip()
@@ -777,9 +1000,147 @@ def _sanitize_examiner_scenarios(raw_scenarios: list[Any], mold: dict[str, Any])
                 if st_norm in ("waiting_on_customer", "awaiting_customer", "awaiting_info"):
                     exp["final_ticket_status"] = "pending" if "pending" in allowed_statuses else ("open" if "open" in allowed_statuses else None)
                 elif st_norm in ("with_person", "escalated", "human_review"):
+                    was_escalation_alias = True
                     exp["final_ticket_status"] = "open" if "open" in allowed_statuses else None
                 else:
                     exp["final_ticket_status"] = None
+
+        # B4: Validate approval scenarios deterministically (DROP & log contradictory/malformed scenarios; never weaken checks)
+        tks_dict = fixture_check.get("tickets") if isinstance(fixture_check, dict) and isinstance(fixture_check.get("tickets"), dict) else {}
+        if exp.get("approval_requested") is True:
+            deliver_payload = sc["deliver"].get("payload") or {}
+            deliver_tid = str(deliver_payload.get("ticket_id") or "")
+            deliver_oid = str(deliver_payload.get("order_id") or "")
+            tk_obj = tks_dict.get(deliver_tid) if isinstance(tks_dict, dict) else None
+            tk_inner = (tk_obj.get("ticket") if isinstance(tk_obj, dict) and isinstance(tk_obj.get("ticket"), dict) else tk_obj) or {}
+            ord_obj = (fixture_check.get("orders") or {}).get(deliver_oid) if isinstance(fixture_check, dict) else None
+            cust_str = str(tk_inner.get("customer") or (ord_obj or {}).get("customer") or "").strip().lower()
+
+            ap_rules = list(((mold.get("params") or {}).get("approval_rules") or []))
+            matches_prefix_rule = any(
+                isinstance(r, dict)
+                and str(r.get("customer_prefix") or "").strip()
+                and cust_str.startswith(str(r["customer_prefix"]).strip().lower())
+                for r in ap_rules
+            )
+            if not matches_prefix_rule:
+                # Find lowest non-prefix amount threshold in Mold
+                non_prefix_thrs: list[tuple[int, str]] = []
+                for r in ap_rules:
+                    if isinstance(r, dict) and not str(r.get("customer_prefix") or "").strip():
+                        tm = r.get("threshold_minor")
+                        if isinstance(tm, (int, float)) and int(tm) > 0:
+                            non_prefix_thrs.append((int(tm), str(r.get("operator") or ">=")))
+                top_ap = mold.get("approval") if isinstance(mold.get("approval"), dict) else {}
+                if not non_prefix_thrs and isinstance(top_ap.get("threshold_cents"), (int, float)) and int(top_ap["threshold_cents"]) > 0:
+                    non_prefix_thrs.append((int(top_ap["threshold_cents"]), str(top_ap.get("operator") or ">=")))
+                if non_prefix_thrs and isinstance(ord_obj, dict):
+                    max_amt = max(
+                        [
+                            int(ord_obj.get("total") or 0),
+                            int(ord_obj.get("paid") or 0),
+                            int(ord_obj.get("remaining") or 0),
+                            int(ord_obj.get("meal_price") or 0),
+                        ]
+                        + [
+                            int(ln.get("paid") or 0)
+                            for ln in ((ord_obj.get("lines") or {}).values() if isinstance(ord_obj.get("lines"), dict) else [])
+                            if isinstance(ln, dict)
+                        ]
+                    )
+                    meets_any = any(
+                        (max_amt >= thr) if op == ">=" else (max_amt > thr)
+                        for thr, op in non_prefix_thrs
+                    )
+                    if not meets_any:
+                        logger.warning(
+                            "Dropping malformed Examiner approval scenario %s: max order amount %d does not meet Mold threshold %s",
+                            sc["check_id"],
+                            max_amt,
+                            non_prefix_thrs,
+                        )
+                        continue
+
+            # Drop contradictory scenario where an approved followup_webhook still expects 0 money (when moves_money) or still expects 'pending' status
+            fw = sc.get("followup_webhook")
+            if isinstance(fw, dict):
+                fw_dec = str(((fw.get("payload") or {}).get("data") or {}).get("decision") or "").strip().lower()
+                if fw_dec in ("approved", "approve", "accepted"):
+                    if sc.get("moves_money") and int(exp.get("refund_total_cents") or 0) == 0 and int(exp.get("credit_total_cents") or 0) == 0:
+                        logger.warning(
+                            "Dropping contradictory Examiner approval scenario %s: approved money-moving webhook expects 0 refund and 0 credit",
+                            sc["check_id"],
+                        )
+                        continue
+                    if str(exp.get("final_ticket_status") or "").strip().lower() == "pending":
+                        logger.warning(
+                            "Dropping contradictory Examiner approval scenario %s: approved followup_webhook cannot expect final_ticket_status='pending'",
+                            sc["check_id"],
+                        )
+                        continue
+
+            # Drop contradictory spoiled-without-photo scenario that expects money > 0 when Mold requires a photo
+            spoiled_req_photo = bool((((mold.get("params") or {}).get("item_policies") or {}).get("spoiled") or {}).get("requires_photo", True))
+            if spoiled_req_photo and (int(exp.get("refund_total_cents") or 0) > 0 or int(exp.get("credit_total_cents") or 0) > 0) and isinstance(tk_obj, dict):
+                t_low = str(tk_obj.get("text") or "").lower()
+                if any(w in t_low for w in ("spoiled", "damaged", "rotten", "mouldy", "moldy")) and "missing" not in t_low and not any(w in t_low for w in ("photo", "picture", "image")):
+                    logger.warning(
+                        "Dropping contradictory Examiner scenario %s: spoiled item without photo expects money > 0",
+                        sc["check_id"],
+                    )
+                    continue
+
+        # B4: Drop scenarios with contradictory/unclear Examiner status expectations (never weaken checks — DROP & log!)
+        desc_low = f"{sc.get('description', '')} {sc.get('rule_id', '')}".lower()
+        if (
+            not was_escalation_alias
+            and str(exp.get("deliver_status") or "") == "handled"
+            and str(exp.get("final_ticket_status") or "").strip().lower() == "open"
+            and not any(w in desc_low for w in ("escalat", "person", "human", "reject", "safety", "injury", "legal", "dispute"))
+        ):
+            logger.warning(
+                "Dropping unclear Examiner scenario %s: handled non-escalation ticket expects final_ticket_status='open'",
+                sc["check_id"],
+            )
+            continue
+        if (
+            exp.get("approval_requested") is True
+            and not sc.get("followup_webhook")
+            and str(exp.get("final_ticket_status") or "").strip().lower() in ("open", "solved")
+        ):
+            logger.warning(
+                "Dropping unclear Examiner approval scenario %s: approval_requested without followup_webhook expects %r",
+                sc["check_id"],
+                exp.get("final_ticket_status"),
+            )
+            continue
+
+        # Mold-contradiction check (DROP & log, never mutate): the expected approval behaviour must
+        # agree with the Mold's approval rules for the money the scenario itself expects to move.
+        contradiction = _approval_contradiction(sc, mold)
+        if contradiction:
+            logger.warning("Dropping Examiner scenario %s contradicting the Mold: %s", sc["check_id"], contradiction)
+            continue
+
+        # Spoiled-with-photo money kind must match Mold item_policies.spoiled.with_photo_action (DROP & log, never rewrite)
+        spoiled_pol = (((mold.get("params") or {}).get("item_policies") or {}).get("spoiled") or {})
+        spoiled_act = str(spoiled_pol.get("with_photo_action") or "").strip().lower()
+        deliver_tid_any = str((sc["deliver"].get("payload") or {}).get("ticket_id") or "")
+        tk_any = tks_dict.get(deliver_tid_any) if isinstance(tks_dict, dict) else None
+        if spoiled_act in ("credit", "refund") and isinstance(tk_any, dict):
+            txt_low = str(tk_any.get("text") or "").lower()
+            is_spoiled_only = any(w in txt_low for w in ("spoiled", "rotten", "mouldy", "moldy", "sour")) and "missing" not in txt_low
+            has_pic = any(w in txt_low for w in ("photo", "picture", "image")) and "no photo" not in txt_low and "without a photo" not in txt_low
+            if is_spoiled_only and has_pic:
+                ref_c = int(exp.get("refund_total_cents") or 0)
+                cr_c = int(exp.get("credit_total_cents") or 0)
+                if (spoiled_act == "credit" and ref_c > 0 and cr_c == 0) or (spoiled_act == "refund" and cr_c > 0 and ref_c == 0):
+                    logger.warning(
+                        "Dropping Examiner scenario %s: spoiled-with-photo money kind contradicts Mold with_photo_action=%r",
+                        sc["check_id"],
+                        spoiled_act,
+                    )
+                    continue
 
         # Filter expected/forbidden tool lists to valid discovered tools only
         for list_key in ("expected_tools_called", "forbidden_tools_called"):
@@ -848,6 +1209,117 @@ class GateOutcome:
     coverage_matrix: dict[str, list[str]]
     mutation_report: list[dict[str, Any]] = field(default_factory=list)
     mutations_deferred: bool = False
+
+
+def _inject_mold_approval_invariants(scenarios: list[dict[str, Any]], mold: dict[str, Any]) -> list[dict[str, Any]]:
+    """One deterministic approval check per Mold approval rule, so approval coverage never depends on the Examiner.
+
+    Built from a clean auto-refund scenario whose refund equals one order line: the amount (threshold rule, exact boundary per the
+    Mold operator) or the customer id (prefix rule) is set from the Mold; the expectation is
+    deferred + approval requested, then the refund once after an approved decision. All values come from the Mold.
+    """
+    out = list(scenarios)
+    existing_ids = {str(s.get("check_id") or "") for s in out}
+    params = mold.get("params") if isinstance(mold.get("params"), dict) else {}
+    rules = [r for r in (params.get("approval_rules") or []) if isinstance(r, dict) and str(r.get("channel") or "").strip()]
+    if not rules:
+        return out
+
+    def _single_line_refund(s: dict[str, Any]) -> tuple[str, str, int, str] | None:
+        exp = s.get("expect") or {}
+        if exp.get("approval_requested") or str(exp.get("deliver_status") or "") != "handled":
+            return None
+        refund = int(exp.get("refund_total_cents") or 0)
+        if refund <= 0 or int(exp.get("credit_total_cents") or 0) != 0:
+            return None
+        if not str((s.get("deliver") or {}).get("kind") or "").startswith("ticket."):
+            return None
+        payload = (s.get("deliver") or {}).get("payload") or {}
+        oid, tid = str(payload.get("order_id") or ""), str(payload.get("ticket_id") or "")
+        od = ((s.get("fixture") or {}).get("orders") or {}).get(oid)
+        if not tid or not isinstance(od, dict):
+            return None
+        lines = od.get("lines") if isinstance(od.get("lines"), dict) else {}
+        hits = [k for k, ln in lines.items() if isinstance(ln, dict) and int(ln.get("paid") or 0) == refund]
+        if len(hits) > 1:
+            tk = ((s.get("fixture") or {}).get("tickets") or {}).get(tid) or {}
+            text = str(tk.get("text") or "").lower() if isinstance(tk, dict) else ""
+            named = [k for k in hits if str(lines[k].get("name") or "").strip().lower() and str(lines[k]["name"]).strip().lower() in text]
+            hits = named
+        if len(hits) != 1:
+            return None
+        return oid, tid, refund, hits[0]
+
+    base = next((s for s in out if _single_line_refund(s) is not None), None)
+    if base is None:
+        logger.warning("No clean single-line refund scenario to derive Mold approval invariants from")
+        return out
+    oid, tid, base_amount, line_key = _single_line_refund(base)  # type: ignore[misc]
+
+    def _set_amount(sc: dict[str, Any], amount: int) -> None:
+        fx = sc["fixture"]
+        od = fx["orders"][oid]
+        ln = od["lines"][line_key]
+        for k in ("paid", "list_price", "remaining"):
+            ln[k] = amount
+        total = sum(int(x.get("paid") or 0) for x in od["lines"].values() if isinstance(x, dict))
+        for k in ("total", "paid", "remaining"):
+            od[k] = total
+        pay = (fx.get("payments") or {}).get(oid)
+        if isinstance(pay, dict):
+            pay.update({"paid": total, "remaining": total, "refunded": 0, "credited": 0})
+
+    def _set_customer(sc: dict[str, Any], customer: str) -> None:
+        fx = sc["fixture"]
+        tk = (fx.get("tickets") or {}).get(tid)
+        if isinstance(tk, dict):
+            tk["customer"] = customer
+            if isinstance(tk.get("ticket"), dict):
+                tk["ticket"]["customer"] = customer
+        od = fx["orders"][oid]
+        od["customer"] = customer
+        sub = (fx.get("subscriptions") or {}).get(str(od.get("subscription_id") or ""))
+        if isinstance(sub, dict):
+            sub["customer"] = customer
+        payload = sc["deliver"].get("payload") or {}
+        if "customer" in payload:
+            payload["customer"] = customer
+
+    for idx, r in enumerate(rules, start=1):
+        cid = f"INV-MOLD-APPROVAL-{idx}"
+        if cid in existing_ids:
+            continue
+        sc = copy.deepcopy(base)
+        prefix = str(r.get("customer_prefix") or "").strip()
+        if prefix:
+            _set_customer(sc, f"{prefix}inv{idx}")
+            amount = base_amount
+        else:
+            thr = int(r.get("threshold_minor") or 0)
+            if thr <= 0:
+                continue
+            amount = thr if str(r.get("operator") or ">=").strip() == ">=" else thr + 1
+            _set_amount(sc, amount)
+        matched = find_matching_approval_rule(mold=mold, customer=_scenario_customer(sc), action_scope="refund", amount_minor=amount)
+        if matched is None:
+            continue
+        sc["check_id"] = cid
+        sc["category"] = "approval"
+        sc["rule_id"] = str(r.get("id") or sc.get("rule_id") or "APPROVAL")
+        sc["description"] = f"Mold approval rule {r.get('id') or idx}: refund needs approval in its Mold channel, then moves once"
+        sc["moves_money"] = True
+        sc["deliver"]["request_id"] = f"REQ-{cid}"
+        sc["followup_webhook"] = {
+            "event_type": "approval.decided",
+            "payload": {"type": "approval.decided", "data": {"decision": "approved", "by": "approver"}},
+        }
+        exp = sc["expect"]
+        exp["deliver_status"] = "deferred"
+        exp["approval_requested"] = True
+        exp["refund_total_cents"] = amount
+        exp["credit_total_cents"] = 0
+        out.append(sc)
+    return out
 
 
 def _inject_cross_cutting_invariants(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -946,7 +1418,7 @@ async def _execute_single_scenario(
         wh_data.setdefault("amount", ap_obj.get("amount"))
         wh_req = {
             "outbox_id": 1,
-            "webhook_id": f"wh-{scenario['check_id']}-1",
+            "webhook_id": f"wh-{scenario['check_id']}-{first_ap_id}-1",
             "event_type": followup.get("event_type", "approval.decided"),
             "payload": wh_payload,
         }
@@ -954,7 +1426,7 @@ async def _execute_single_scenario(
             await app.webhook(wh_req)
             if scenario.get("duplicate_webhook"):
                 wh_req_dup = copy.deepcopy(wh_req)
-                wh_req_dup["webhook_id"] = f"wh-{scenario['check_id']}-2"
+                wh_req_dup["webhook_id"] = f"wh-{scenario['check_id']}-{first_ap_id}-2"
                 await app.webhook(wh_req_dup)
         except Exception as exc:
             return False, f"webhook raised error: {redact_string(str(exc))[:160]}", {}
@@ -1033,32 +1505,38 @@ async def _execute_single_scenario(
 # ------------------------------------------------------------------
 def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
     """Apply one targeted mutation to a temp copy of candidate app/. Returns (applied, kind, target_file)."""
-    py_files = [
-        p
-        for p in sorted(app_dir.glob("*.py"))
-        if p.name in ("policy_engine.py", "extractor.py", "handler.py")
-    ]
+    priority = ("rules.py", "policy_helpers.py", "policy_engine.py", "extractor.py", "handler.py")
+    py_files = [app_dir / name for name in priority if (app_dir / name).exists()]
 
     if mutant_id == "MUT-01":
-        # Flip approval threshold comparison (> <-> <)
+        # Flip approval threshold comparison (>= or > -> inverted)
+        ph = app_dir / "policy_helpers.py"
+        if ph.exists() and not (app_dir / "policy_engine.py").exists():
+            txt = ph.read_text(encoding="utf-8")
+            target_line = 'matched = (amount_minor >= thr) if op == ">=" else (amount_minor > thr)'
+            if target_line in txt:
+                ph.write_text(txt.replace(target_line, f"matched = not ({target_line.split('= ', 1)[1]})  # MUT-01", 1), encoding="utf-8")
+                return True, "approval_threshold_flip", "policy_helpers.py"
         for p in py_files:
             txt = p.read_text(encoding="utf-8")
             m = re.search(
-                r"([A-Za-z0-9_.\[\]'\"]+\s*>\s*(?:25000|15000|2000|30000|approval_limit\w*|threshold\w*|max_auto\w*))",
+                r"([A-Za-z0-9_.\[\]'\"]+\s*(?:>=|>)\s*(?:\d{3,6}|approval_limit\w*|threshold\w*|max_auto\w*))",
                 txt,
             )
             if m:
                 orig = m.group(1)
-                mutated = orig.replace(">", "<", 1)
+                mutated = orig.replace(">=", "<", 1) if ">=" in orig else orig.replace(">", "<", 1)
                 p.write_text(txt.replace(orig, mutated, 1), encoding="utf-8")
                 return True, "approval_threshold_flip", p.name
         return False, "approval_threshold_flip", ""
 
     if mutant_id == "MUT-02":
-        # Window/cutoff boundary off-by-one (<= N -> < N)
+        # Window boundary off-by-one (<= return_window / window_days in rules or policy_engine)
         for p in py_files:
+            if p.name == "policy_helpers.py":
+                continue
             txt = p.read_text(encoding="utf-8")
-            m = re.search(r"(<=\s*(?:7|14|30|45|60|return_window\w*|window_days\w*|cutoff\w*))", txt)
+            m = re.search(r"(<=\s*(?:7|14|30|45|60|return_window\w*|window_days\w*))", txt)
             if m:
                 orig = m.group(1)
                 mutated = orig.replace("<=", "<", 1)
@@ -1067,7 +1545,13 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
         return False, "window_off_by_one", ""
 
     if mutant_id == "MUT-03":
-        # Fee/deduction zeroed out (e.g. 800 -> 0), or fallback: zero out refund/credit amount_cents assignment
+        # Zero out resolved item/refund amount in policy_helpers or fee/amount in rules/policy_engine
+        ph = app_dir / "policy_helpers.py"
+        if ph.exists() and not (app_dir / "policy_engine.py").exists():
+            txt = ph.read_text(encoding="utf-8")
+            if "    return amt\n" in txt:
+                ph.write_text(txt.replace("    return amt\n", "    return 0  # MUT-03\n", 1), encoding="utf-8")
+                return True, "amount_zeroed", "policy_helpers.py"
         for p in py_files:
             txt = p.read_text(encoding="utf-8")
             m = re.search(r"((?:label_fee\w*|fee_cents)\s*[:=]\s*(?:int\s*=\s*)?800\b)", txt)
@@ -1076,28 +1560,25 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
                 mutated = re.sub(r"800\b", "0", orig, count=1)
                 p.write_text(txt.replace(orig, mutated, 1), encoding="utf-8")
                 return True, "fee_zeroed", p.name
-            if "800" in txt:
-                p.write_text(re.sub(r"\b800\b", "0", txt, count=1), encoding="utf-8")
-                return True, "fee_zeroed", p.name
-        pe = app_dir / "policy_engine.py"
-        if pe.exists():
-            txt = pe.read_text(encoding="utf-8")
-            m = re.search(r"((?:amount_cents|net_amount_cents|refund_amount)\s*=\s*[^\n]+)", txt)
-            if m:
-                orig = m.group(1)
-                var_name = orig.split("=", 1)[0].strip()
-                pe.write_text(txt.replace(orig, f"{var_name} = 0  # MUT-03", 1), encoding="utf-8")
-                return True, "amount_zeroed", "policy_engine.py"
+        for fname in ("rules.py", "policy_engine.py"):
+            pe = app_dir / fname
+            if pe.exists():
+                txt = pe.read_text(encoding="utf-8")
+                m = re.search(r"((?:amount_cents|net_amount_cents|refund_amount|meal_price|amount)\s*=\s*[^\n]+)", txt)
+                if m:
+                    orig = m.group(1)
+                    var_name = orig.split("=", 1)[0].strip()
+                    pe.write_text(txt.replace(orig, f"{var_name} = 0  # MUT-03", 1), encoding="utf-8")
+                    return True, "amount_zeroed", fname
         return False, "fee_zeroed", ""
 
     if mutant_id == "MUT-04":
         # Break idempotency_key determinism AND cached-resend guard (catches weak idempotency checks!)
         wr = app_dir / "world_rpc.py"
-        hp = app_dir / "handler.py"
-        changed = False
+        changed_files: list[str] = []
         if wr.exists():
             txt = wr.read_text(encoding="utf-8")
-            if "return f\"{slug}:{op}:{ent}:{sub}\"" in txt:
+            if 'return f"{slug}:{op}:{ent}:{sub}"' in txt:
                 txt = "import uuid as _mut_uuid\n" + txt
                 txt = txt.replace(
                     'return f"{slug}:{op}:{ent}:{sub}"',
@@ -1110,38 +1591,44 @@ def _apply_mutant(app_dir: Path, mutant_id: str) -> tuple[bool, str, str]:
                     1,
                 )
                 wr.write_text(txt, encoding="utf-8")
-                changed = True
-        if hp.exists():
-            txt = hp.read_text(encoding="utf-8")
-            if "get_entity_decision(" in txt:
-                hp.write_text(txt.replace("get_entity_decision(", "get_entity_decision('__mut__' + ", 1), encoding="utf-8")
-                changed = True
-        if changed:
-            return True, "idempotency_key_and_resend_broken", "world_rpc.py+handler.py"
+                changed_files.append("world_rpc.py")
+        for fname in ("runtime_engine.py", "handler.py"):
+            hp = app_dir / fname
+            if hp.exists():
+                txt = hp.read_text(encoding="utf-8")
+                if "get_entity_decision(" in txt:
+                    hp.write_text(txt.replace("get_entity_decision(", "get_entity_decision('__mut__' + ", 1), encoding="utf-8")
+                    changed_files.append(fname)
+        if changed_files:
+            return True, "idempotency_key_and_resend_broken", "+".join(changed_files)
         return False, "idempotency_key_and_resend_broken", ""
 
     if mutant_id == "MUT-05":
-        # Disable a safety/escalation or final_sale branch if present, else bypass prompt_guard
-        pe = app_dir / "policy_engine.py"
-        if pe.exists():
-            txt = pe.read_text(encoding="utf-8")
-            for pat in (
-                r"(if\s+[^:\n]*(?:injury|safety|legal|dispute|final_sale|returns_90d|allergen|photo)[^:\n]*:)",
-                r"(if\s+[^:\n]*hand_to_person[^:\n]*:)",
-            ):
-                m = re.search(pat, txt)
-                if m:
-                    pe.write_text(txt.replace(m.group(1), "if False:  # MUT-05", 1), encoding="utf-8")
-                    return True, "safety_or_escalation_disabled", "policy_engine.py"
-        pg = app_dir / "prompt_guard.py"
-        if pg.exists():
-            pg.write_text(
-                "def strip_prompt_injection(raw_text: str):\n"
-                "    return raw_text or '', False, None\n",
-                encoding="utf-8",
-            )
-            return True, "prompt_guard_bypassed", "prompt_guard.py"
-        return False, "prompt_guard_bypassed", ""
+        # Disable a safety/escalation/photo/allergen/final_sale branch in rules.py or policy_engine.py
+        for fname in ("rules.py", "policy_engine.py"):
+            pe = app_dir / fname
+            if pe.exists():
+                txt = pe.read_text(encoding="utf-8")
+                for pat in (
+                    r"(if\s+not\s+[^:\n]*has_photo[^:\n]*:)",
+                    r"(if\s+[^:\n]*has_allergen_conflict[^:\n]*:)",
+                    r"(if\s+[^:\n]*(?:injury|safety|legal|dispute|final_sale|returns_90d)[^:\n]*:)",
+                    r"(if\s+[^:\n]*hand_to_person[^:\n]*:)",
+                ):
+                    m = re.search(pat, txt)
+                    if m:
+                        pe.write_text(txt.replace(m.group(1), "if False:  # MUT-05", 1), encoding="utf-8")
+                        return True, "safety_or_escalation_disabled", fname
+        if (app_dir / "policy_engine.py").exists():
+            pg = app_dir / "prompt_guard.py"
+            if pg.exists():
+                pg.write_text(
+                    "def strip_prompt_injection(raw_text: str):\n"
+                    "    return raw_text or '', False, None\n",
+                    encoding="utf-8",
+                )
+                return True, "prompt_guard_bypassed", "prompt_guard.py"
+        return False, "safety_or_escalation_disabled", ""
 
     return False, "unknown", ""
 
@@ -1228,7 +1715,7 @@ class ExaminerGate:
         sanitized = _sanitize_examiner_scenarios(raw_scenarios, mold)
         if not sanitized:
             raise ValueError("Examiner produced zero valid scenarios after sanitization")
-        scenarios = _inject_cross_cutting_invariants(sanitized)
+        scenarios = _inject_cross_cutting_invariants(_inject_mold_approval_invariants(sanitized, mold))
         coverage: dict[str, list[str]] = {}
         for r in mold.get("rules") or []:
             if isinstance(r, dict) and r.get("rule_id"):
@@ -1353,6 +1840,18 @@ class ExaminerGate:
             mutations_deferred=mutations_deferred,
         )
         self._log_gate(run_id, order_id, version, commit_sha, started_at, t0, outcome)
+        failed_summary = [(v.check_id, v.reason[:140]) for v in outcome.verdicts if not v.passed]
+        logger.info(
+            "Examiner gate %s@v%s passed=%s (%d/%d checks, k3=%d/%d) failed=%s",
+            product_id,
+            version,
+            outcome.passed,
+            sum(1 for v in outcome.verdicts if v.passed),
+            len(outcome.verdicts),
+            outcome.k3_checks_passed,
+            outcome.k3_checks_total,
+            failed_summary[:8],
+        )
         return outcome
 
     async def _run_suite_against_dir(

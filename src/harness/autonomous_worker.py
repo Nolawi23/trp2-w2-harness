@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import json
 import logging
 import os
 import re
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,19 +22,21 @@ from harness.contract_worker import bump_release_version
 from harness.discovery_mold import (
     DEFAULT_DISCOVERY_CALL_CAP,
     DiscoveryBundle,
+    apply_mold_change_diff,
     build_fallback_mold,
     render_mold_markdown,
     run_live_discovery,
     synthesize_mold,
 )
-from harness.examiner_gate import ExaminerGate, GateOutcome
+from harness.examiner_gate import ClassifyProxyServer, ExaminerGate, GateOutcome
 from harness.front_door import FrontDoor
 from harness.git_publisher import BotGitPublisher
-from harness.llm_gateway import LLMGateway
+from harness.llm_gateway import BudgetExceededError, LLMGateway
 from harness.practice_probe import run_practice_probe
 from harness.process_manager import ProductProcessManager
 from harness.redaction import redact_data, redact_string
 from harness.safe_fallback import build_safe_fallback_release
+from harness.sdk_manifest import verify_sdk_integrity
 from harness.mcp_client import MCPError
 from harness.storage import StateStore, _safe_filename, utc_now_iso
 from harness.world_client import ClientFactory, WorldMCPClient, is_real_world_url
@@ -48,7 +52,7 @@ EXPIRY_SAFETY_MARGIN_S = 300.0
 PHASE2_RESERVE_S = 55 * 60.0
 MIN_BUILD_S = 10 * 60.0
 WORLD_WAIT_DEFAULT_S = 30 * 60.0
-WORLD_WAIT_BACKOFF_S: tuple[float, ...] = (10.0, 20.0, 30.0, 60.0)
+WORLD_WAIT_BACKOFF_S: tuple[float, ...] = (10.0, 20.0, 30.0, 30.0)
 _MCP_5XX_RE = re.compile(r"MCP HTTP 5\d\d")
 
 
@@ -165,17 +169,29 @@ class AutonomousOrderWorker:
         self._bundles: dict[str, DiscoveryBundle] = {}
         self._molds: dict[str, dict[str, Any]] = {}
         self._world_clients: dict[str, WorldMCPClient] = {}
+        self._classify_proxies: dict[str, ClassifyProxyServer] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._world_wait_backoff_s: tuple[float, ...] = WORLD_WAIT_BACKOFF_S
 
         # Wire FrontDoor live traffic + webhook drain to ProductProcessManager
         self.front_door.set_deliver_handler(self.process_manager.route_deliver)
 
+    async def _ensure_classify_proxy(self, run_id: str, order_id: str) -> ClassifyProxyServer:
+        proxy = self._classify_proxies.get(run_id)
+        if proxy is None:
+            proxy = ClassifyProxyServer(gateway=self.gateway, run_id=run_id, order_id=order_id)
+            await proxy.start()
+            self._classify_proxies[run_id] = proxy
+        return proxy
+
     async def aclose(self) -> None:
         for t in list(self._bg_tasks):
             t.cancel()
         self._bg_tasks.clear()
         await self.process_manager.aclose()
+        for cp in list(self._classify_proxies.values()):
+            await cp.stop()
+        self._classify_proxies.clear()
         for wc in list(self._world_clients.values()):
             await wc.aclose()
         self._world_clients.clear()
@@ -255,7 +271,8 @@ class AutonomousOrderWorker:
                     )
                     raise
                 backoff = self._world_wait_backoff_s
-                delay = min(backoff[min(attempt - 1, len(backoff) - 1)], max(0.0, remaining))
+                step = backoff[min(attempt - 1, len(backoff) - 1)]
+                delay = min(step + step * 0.25 * random.random(), max(0.0, remaining))
                 logger.warning(
                     "World not answering (%s) for order %s, attempt %d; retrying in %.0f s (will keep trying %.0f more min)",
                     type(exc).__name__,
@@ -452,8 +469,21 @@ class AutonomousOrderWorker:
                 )
                 self._bundles[product_id] = bundle
 
-            # 2. Mold Synthesis
+            # 2. Mold Synthesis (with B5 fast change hot-swap <= 30s when rules.py already exists!)
+            t_order_start = time.monotonic()
             prev_mold = self._molds.get(product_id) if is_change else None
+            if is_change and prev_mold is None and (product_root / "mold").exists():
+                mold_files = sorted((product_root / "mold").glob("v*.json"))
+                if mold_files:
+                    try:
+                        prev_mold = json.loads(mold_files[-1].read_text(encoding="utf-8"))
+                    except Exception:
+                        prev_mold = None
+
+            fast_hotswap_active = False
+            needs_bg_code_repair = False
+            budget_exceeded_reason: str | None = None
+
             if self.config.discovery_only and is_change:
                 # A3: On change order in --discovery-only mode, skip LLM wait and ship safe fallback v2 immediately!
                 mold = build_fallback_mold(
@@ -482,16 +512,54 @@ class AutonomousOrderWorker:
                         version=target_version,
                         previous_mold=prev_mold,
                     )
+            elif (
+                is_change
+                and prev_mold is not None
+                and (product_root / "app" / "rules.py").exists()
+                and not (product_root / "FALLBACK_NOTICE.md").exists()
+            ):
+                # B5: Change hot-swap <= 30s — LLM JSON diff over Mold values -> deterministic validation ->
+                # same verified rules.py + new Mold side-by-side -> report_change_live!
+                try:
+                    mold, needs_bg_code_repair = await apply_mold_change_diff(
+                        previous_mold=prev_mold,
+                        change_request_text=request_text,
+                        new_version=target_version,
+                        gateway=self.gateway,
+                        store=self.store,
+                        run_id=run_id,
+                        order_id=order_id,
+                    )
+                    fast_hotswap_active = True
+                except BudgetExceededError as exc:
+                    budget_exceeded_reason = str(exc)
+                    mold = build_fallback_mold(
+                        bundle=bundle,
+                        product_id=product_id,
+                        version=target_version,
+                        previous_mold=prev_mold,
+                        change_request_text=request_text,
+                    )
             else:
-                mold = await synthesize_mold(
-                    bundle=bundle,
-                    product_id=product_id,
-                    version=target_version,
-                    gateway=self.gateway,
-                    store=self.store,
-                    previous_mold=prev_mold,
-                    change_request_text=request_text if is_change else None,
-                )
+                try:
+                    mold = await synthesize_mold(
+                        bundle=bundle,
+                        product_id=product_id,
+                        version=target_version,
+                        gateway=self.gateway,
+                        store=self.store,
+                        previous_mold=prev_mold,
+                        change_request_text=request_text if is_change else None,
+                    )
+                except BudgetExceededError as exc:
+                    budget_exceeded_reason = str(exc)
+                    mold = build_fallback_mold(
+                        bundle=bundle,
+                        product_id=product_id,
+                        version=target_version,
+                        previous_mold=prev_mold,
+                        change_request_text=request_text if is_change else None,
+                    )
             self._molds[product_id] = mold
             mold_md = render_mold_markdown(mold)
 
@@ -500,8 +568,8 @@ class AutonomousOrderWorker:
                 order_id,
                 run_id=run_id,
                 state="building",
-                stage="scaffold",
-                note=f"Scaffolding {product_id}@{target_version}",
+                stage="change_hotswap" if fast_hotswap_active else "scaffold",
+                note=f"{'Hot-swapping Mold' if fast_hotswap_active else 'Scaffolding'} {product_id}@{target_version}",
             )
             published = await self.publisher.ensure_repo_and_open_issue(
                 product_id=product_id,
@@ -513,27 +581,65 @@ class AutonomousOrderWorker:
                 title=f"[v{target_version}] {'Change order' if is_change else 'Initial build'} ({order_id})",
                 body=f"Run: `{run_id}`\nOrder: `{order_id}`\nClient: `{client_name}`\n\n{request_text[:1000]}",
             )
-            self.scaffolder.scaffold(
-                product_root=product_root,
-                mold=mold,
-                mold_md=mold_md,
-                run_id=run_id,
-                order_id=order_id,
-                issue_number=published.issue_number,
-            )
 
             is_fallback_release = False
             gate: GateOutcome
-            if self.config.discovery_only:
-                # A3: --discovery-only skips LLM builder & Examiner, logs 'builder skipped by design', deploys safe fallback
+            scenarios: list[dict[str, Any]] = []
+            holdout_dir: Path | None = None
+
+            if fast_hotswap_active:
+                # B5 critical path: write ONLY mold/v<ver>.{json,md}, keep verified rules.py & SDK intact, commit!
+                mold_dir = product_root / "mold"
+                mold_dir.mkdir(parents=True, exist_ok=True)
+                (mold_dir / f"v{target_version}.json").write_text(
+                    json.dumps(mold, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+                (mold_dir / f"v{target_version}.md").write_text(mold_md, encoding="utf-8")
+                sdk_ok, sdk_mismatches = verify_sdk_integrity(product_root)
+                if not sdk_ok:
+                    raise RuntimeError(f"SDK integrity failed before hot-swap: {sdk_mismatches}")
+                cur_sha = self._git_commit_mold(
+                    product_root=product_root,
+                    version=target_version,
+                    issue_number=published.issue_number,
+                )
+                gate = GateOutcome(
+                    passed=True,
+                    sdk_integrity_ok=True,
+                    sdk_mismatches=[],
+                    verdicts=[],
+                    k3_checks_total=0,
+                    k3_checks_passed=0,
+                    coverage_matrix={},
+                    mutations_deferred=True,
+                )
+            else:
+                self.scaffolder.scaffold(
+                    product_root=product_root,
+                    mold=mold,
+                    mold_md=mold_md,
+                    run_id=run_id,
+                    order_id=order_id,
+                    issue_number=published.issue_number,
+                )
+
+            if fast_hotswap_active:
+                pass
+            elif self.config.discovery_only or budget_exceeded_reason is not None:
+                # A3 / B8: --discovery-only or $1.00 budget cap -> log cleanly and deploy safe fallback
+                skip_reason = (
+                    f"run budget cap reached: {budget_exceeded_reason}"
+                    if budget_exceeded_reason is not None
+                    else "builder skipped by design"
+                )
                 self.store.append_ledger_log(
                     run_id=run_id,
                     order_id=order_id,
                     stage=f"builder_v{target_version}",
-                    status="skipped",
+                    status="fallback" if budget_exceeded_reason is not None else "skipped",
                     details={
-                        "reason": "builder skipped by design",
-                        "mode": "discovery_only",
+                        "reason": skip_reason,
+                        "mode": "budget_cap" if budget_exceeded_reason is not None else "discovery_only",
                         "product_id": product_id,
                         "version": target_version,
                         "kind": kind,
@@ -549,7 +655,7 @@ class AutonomousOrderWorker:
                     store=self.store,
                     author_name=self.publisher.bot_login,
                     author_email=self.publisher.bot_email,
-                    reason_note="builder skipped by design (--discovery-only mode).",
+                    reason_note=skip_reason,
                 )
                 cur_sha = fb["commit_sha"]
                 is_fallback_release = True
@@ -571,64 +677,36 @@ class AutonomousOrderWorker:
                     run_id=run_id,
                     order_id=order_id,
                 )
-                examiner_task = asyncio.create_task(
-                    self.examiner.generate_holdout_suite(
-                        mold=mold,
-                        conversations_summary=bundle.qa,
-                        run_id=run_id,
-                        order_id=order_id,
+                try:
+                    examiner_task = asyncio.create_task(
+                        self.examiner.generate_holdout_suite(
+                            mold=mold,
+                            conversations_summary=bundle.qa,
+                            run_id=run_id,
+                            order_id=order_id,
+                        )
                     )
-                )
-                builder_task = asyncio.create_task(
-                    self.coder.build_or_repair(
-                        sandbox=sandbox,
-                        mold=mold,
-                        run_id=run_id,
-                        order_id=order_id,
-                        issue_number=published.issue_number,
-                        max_turns=14 if is_change else 24,
+                    builder_task = asyncio.create_task(
+                        self.coder.build_or_repair(
+                            sandbox=sandbox,
+                            mold=mold,
+                            run_id=run_id,
+                            order_id=order_id,
+                            issue_number=published.issue_number,
+                            max_turns=14 if is_change else 24,
+                        )
                     )
-                )
-                (holdout_dir, scenarios, cov), build_res = await asyncio.gather(examiner_task, builder_task)
-                cur_sha = build_res.commit_sha
+                    (holdout_dir, scenarios, cov), build_res = await asyncio.gather(examiner_task, builder_task)
+                    cur_sha = build_res.commit_sha
 
-                # 5. Examiner Gate + Bounded Repair Loop (max 3 rounds)
-                self.store.update_order_status(
-                    order_id,
-                    run_id=run_id,
-                    state="testing",
-                    stage="examiner_gate",
-                    note=f"Running isolated examiner gate + k=3 for v{target_version}",
-                )
-                gate = await self.examiner.evaluate_candidate(
-                    product_root=product_root,
-                    mold=mold,
-                    scenarios=scenarios,
-                    coverage_matrix=cov,
-                    holdout_dir=holdout_dir,
-                    run_id=run_id,
-                    order_id=order_id,
-                    commit_sha=cur_sha,
-                    is_change_order=is_change,
-                    k_money_runs=3,
-                )
-                for repair_round in range(1, 4):
-                    if gate.passed or time.monotonic() >= deadline_mono:
-                        break
-                    failed_verdicts = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
-                    if not failed_verdicts:
-                        break
-                    rep = await self.coder.build_or_repair(
-                        sandbox=sandbox,
-                        mold=mold,
+                    # 5. Examiner Gate + Bounded Repair Loop (max 3 rounds)
+                    self.store.update_order_status(
+                        order_id,
                         run_id=run_id,
-                        order_id=order_id,
-                        issue_number=published.issue_number,
-                        verdicts=failed_verdicts,
-                        repair_round=repair_round,
-                        max_turns=14,
+                        state="testing",
+                        stage="examiner_gate",
+                        note=f"Running isolated examiner gate + k=3 for v{target_version}",
                     )
-                    cur_sha = rep.commit_sha
                     gate = await self.examiner.evaluate_candidate(
                         product_root=product_root,
                         mold=mold,
@@ -641,8 +719,49 @@ class AutonomousOrderWorker:
                         is_change_order=is_change,
                         k_money_runs=3,
                     )
+                    for repair_round in range(1, 4):
+                        if gate.passed or time.monotonic() >= deadline_mono:
+                            break
+                        failed_verdicts = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
+                        if not failed_verdicts:
+                            break
+                        rep = await self.coder.build_or_repair(
+                            sandbox=sandbox,
+                            mold=mold,
+                            run_id=run_id,
+                            order_id=order_id,
+                            issue_number=published.issue_number,
+                            verdicts=failed_verdicts,
+                            repair_round=repair_round,
+                            max_turns=14,
+                        )
+                        cur_sha = rep.commit_sha
+                        gate = await self.examiner.evaluate_candidate(
+                            product_root=product_root,
+                            mold=mold,
+                            scenarios=scenarios,
+                            coverage_matrix=cov,
+                            holdout_dir=holdout_dir,
+                            run_id=run_id,
+                            order_id=order_id,
+                            commit_sha=cur_sha,
+                            is_change_order=is_change,
+                            k_money_runs=3,
+                        )
+                except BudgetExceededError as exc:
+                    budget_exceeded_reason = str(exc)
+                    logger.warning("Run budget cap reached during build/gate: %s", exc)
+                    gate = GateOutcome(
+                        passed=False,
+                        sdk_integrity_ok=True,
+                        sdk_mismatches=[],
+                        verdicts=[],
+                        k3_checks_total=0,
+                        k3_checks_passed=0,
+                        coverage_matrix={},
+                    )
 
-                # C1 Step 5: SAFE FALLBACK — if gate still fails after repair rounds, release zero-money
+                # C1 Step 5: SAFE FALLBACK — if gate still fails after repair rounds or budget cap hit, release zero-money
                 # human-escalation version, log status="fallback" in ledger, and ALWAYS call mark_build_complete!
                 if not gate.passed:
                     failed_list = [v.to_builder_dict() for v in gate.verdicts if not v.passed]
@@ -656,6 +775,11 @@ class AutonomousOrderWorker:
                         store=self.store,
                         author_name=self.publisher.bot_login,
                         author_email=self.publisher.bot_email,
+                        reason_note=(
+                            f"Run budget cap exceeded ({budget_exceeded_reason})."
+                            if budget_exceeded_reason
+                            else None
+                        ),
                     )
                     cur_sha = fb["commit_sha"]
                     is_fallback_release = True
@@ -696,6 +820,10 @@ class AutonomousOrderWorker:
                 ),
             )
 
+            classify_proxy: ClassifyProxyServer | None = None
+            if not is_fallback_release and not self.config.discovery_only:
+                classify_proxy = await self._ensure_classify_proxy(run_id=run_id, order_id=order_id)
+
             await self.process_manager.deploy_version(
                 product_id=product_id,
                 run_id=run_id,
@@ -707,6 +835,8 @@ class AutonomousOrderWorker:
                 app_token=app_token,
                 allowed_tools=list((mold.get("world_tools") or {}).get("app_tool_names") or []),
                 pin_existing_entities=bool(mold.get("pin_existing_entities", True)),
+                classify_url=classify_proxy.url if classify_proxy else None,
+                classify_secret=classify_proxy.secret if classify_proxy else None,
             )
 
             # 7. Report Live to Sim Hours (ONLY AFTER gate or safe-fallback + /healthz + atomic traffic switch!)
@@ -716,8 +846,41 @@ class AutonomousOrderWorker:
                     version=target_version,
                     commit_sha=cur_sha,
                 )
-                # C1 Q3.3: Run deferred 5-mutant audit asynchronously AFTER cutover!
-                if gate.mutations_deferred and not is_fallback_release:
+                swap_elapsed_s = round(time.monotonic() - t_order_start, 3)
+                if fast_hotswap_active:
+                    self.store.append_ledger_log(
+                        run_id=run_id,
+                        order_id=order_id,
+                        stage=f"change_hotswap_v{target_version}",
+                        status="ok",
+                        details={
+                            "product_id": product_id,
+                            "version": target_version,
+                            "commit_sha": cur_sha,
+                            "elapsed_s": swap_elapsed_s,
+                            "needs_bg_code_repair": needs_bg_code_repair,
+                        },
+                    )
+                    if needs_bg_code_repair:
+                        bg_task = asyncio.create_task(
+                            self._repair_hotswapped_change_bg(
+                                run_id=run_id,
+                                order_id=order_id,
+                                product_id=product_id,
+                                product_root=product_root,
+                                base_version=target_version,
+                                mold=mold,
+                                bundle=bundle,
+                                issue_number=published.issue_number,
+                                mcp_url=mcp_url,
+                                app_token=app_token,
+                                classify_proxy=classify_proxy,
+                            )
+                        )
+                        self._bg_tasks.add(bg_task)
+                        bg_task.add_done_callback(self._bg_tasks.discard)
+                elif gate.mutations_deferred and not is_fallback_release and holdout_dir is not None:
+                    # C1 Q3.3: Run deferred 5-mutant audit asynchronously AFTER cutover!
                     mut_task = asyncio.create_task(
                         self.examiner.run_mutation_suite(
                             product_root=product_root,
@@ -786,6 +949,128 @@ class AutonomousOrderWorker:
                 stage="autonomous_order",
                 note=err[:500],
             )
+
+    def _git_commit_mold(self, *, product_root: Path, version: str, issue_number: int | None) -> str:
+        """Commit a validated Mold hot-swap update without touching app/ code."""
+        def _git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(product_root), *args],
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        _git("add", "mold")
+        ref_suffix = f" (refs #{issue_number})" if issue_number else ""
+        msg = f"mold: hot-swap v{version}{ref_suffix}"
+        if _git("status", "--porcelain"):
+            _git(
+                "-c",
+                f"user.name={self.publisher.bot_login}",
+                "-c",
+                f"user.email={self.publisher.bot_email}",
+                "commit",
+                "-m",
+                msg,
+            )
+        return _git("rev-parse", "HEAD")
+
+    async def _repair_hotswapped_change_bg(
+        self,
+        *,
+        run_id: str,
+        order_id: str,
+        product_id: str,
+        product_root: Path,
+        base_version: str,
+        mold: dict[str, Any],
+        bundle: DiscoveryBundle,
+        issue_number: int | None,
+        mcp_url: str,
+        app_token: str | None,
+        classify_proxy: ClassifyProxyServer | None,
+    ) -> None:
+        """B5 background path: if a change needs logic beyond Mold values, repair rules.py and switch ONLY after gate pass."""
+        try:
+            parts = base_version.split(".")
+            patch_ver = f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}" if len(parts) == 3 and parts[2].isdigit() else f"{base_version}.1"
+            patch_mold = dict(mold)
+            patch_mold["version"] = patch_ver
+            mold_dir = product_root / "mold"
+            (mold_dir / f"v{patch_ver}.json").write_text(
+                json.dumps(patch_mold, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            (mold_dir / f"v{patch_ver}.md").write_text(render_mold_markdown(patch_mold), encoding="utf-8")
+
+            sandbox = BuilderToolSandbox(
+                product_root=product_root,
+                tmp_base_dir=self.tmp_dir,
+                store=self.store,
+                run_id=run_id,
+                order_id=order_id,
+            )
+            holdout_dir, scenarios, cov = await self.examiner.generate_holdout_suite(
+                mold=patch_mold,
+                conversations_summary=bundle.qa,
+                run_id=run_id,
+                order_id=order_id,
+            )
+            rep = await self.coder.build_or_repair(
+                sandbox=sandbox,
+                mold=patch_mold,
+                run_id=run_id,
+                order_id=order_id,
+                issue_number=issue_number,
+                repair_round=1,
+                max_turns=10,
+            )
+            gate = await self.examiner.evaluate_candidate(
+                product_root=product_root,
+                mold=patch_mold,
+                scenarios=scenarios,
+                coverage_matrix=cov,
+                holdout_dir=holdout_dir,
+                run_id=run_id,
+                order_id=order_id,
+                commit_sha=rep.commit_sha,
+                is_change_order=True,
+                k_money_runs=3,
+            )
+            if gate.passed:
+                await self.process_manager.deploy_version(
+                    product_id=product_id,
+                    run_id=run_id,
+                    order_id=order_id,
+                    version=patch_ver,
+                    commit_sha=rep.commit_sha,
+                    product_root=product_root,
+                    world_mcp_url=mcp_url,
+                    app_token=app_token,
+                    allowed_tools=list((patch_mold.get("world_tools") or {}).get("app_tool_names") or []),
+                    pin_existing_entities=bool(patch_mold.get("pin_existing_entities", True)),
+                    classify_url=classify_proxy.url if classify_proxy else None,
+                    classify_secret=classify_proxy.secret if classify_proxy else None,
+                )
+                self._molds[product_id] = patch_mold
+                self.store.append_ledger_log(
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=f"change_bg_repair_v{patch_ver}",
+                    status="ok",
+                    details={"product_id": product_id, "version": patch_ver, "commit_sha": rep.commit_sha},
+                )
+            else:
+                self.store.append_ledger_log(
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=f"change_bg_repair_v{patch_ver}",
+                    status="skipped",
+                    details={"reason": "bg_repair_failed_gate; keeping_hotswapped_mold_version", "base_version": base_version},
+                )
+        except Exception as exc:
+            logger.warning("Background change repair failed (keeping hot-swapped v%s): %s", base_version, redact_string(str(exc)))
 
     async def _drain_webhooks_safe(self, *, run_id: str, product_id: str) -> None:
         try:

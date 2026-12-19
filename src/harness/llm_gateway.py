@@ -20,21 +20,36 @@ from harness.storage import StateStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Live-verified models (updated 18 Dec 21:20 EAT after smoke-testing funded program OpenRouter key):
-# - Primary Planner/Builder: openrouter/openai/gpt-4.1-mini (911ms live smoke, 16k output, zero 503 storms).
-# - Independent cross-family Examiner: openrouter/google/gemini-2.5-flash -> groq/openai/gpt-oss-120b.
-# - Fallbacks: gemini-3.1-flash-lite (0 503s in Run 1) ahead of gemini-3.5-flash-lite (13 503s in Run 1).
-# - DROPPED groq/qwen/qwen3.8-27b (OTPM=1000), openrouter gemma-4-26b/glm-5.3 (429), nemotron-3.5-lightning (empty).
+# Live-verified OpenRouter models (measured 19 Dec 10:37 EAT from GET /api/v1/models):
+# - Coder/Repairs (strong-but-cheap): openrouter/openai/gpt-4.1-mini ($0.40/M in, $1.60/M out)
+#   fallback -> openrouter/qwen/qwen3-coder ($0.30/M in, $1.00/M out) -> groq/openai/gpt-oss-120b -> gemini-3.1-flash-lite
+# - Cross-family Examiner: openrouter/google/gemini-2.5-flash-lite ($0.10/M in, $0.40/M out)
+#   fallback -> groq/openai/gpt-oss-120b -> openrouter/openai/gpt-4.1-mini -> gemini-3.1-flash-lite
+# - Classifier (fast-cheap, 10s timeout): openrouter/openai/gpt-4.1-nano ($0.10/M in, $0.40/M out)
+#   fallback -> openrouter/google/gemini-2.5-flash-lite
+DEFAULT_RUN_BUDGET_USD: float = 1.00
+
+MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "openai/gpt-4.1-mini": (0.40, 1.60),
+    "openai/gpt-4.1-nano": (0.10, 0.40),
+    "openai/gpt-4o-mini": (0.15, 0.60),
+    "google/gemini-2.5-flash-lite": (0.10, 0.40),
+    "google/gemini-2.5-flash": (0.30, 2.50),
+    "qwen/qwen3-coder": (0.30, 1.00),
+    "deepseek/deepseek-chat-v3-0324": (0.25, 1.00),
+    "anthropic/claude-haiku-4.5": (1.00, 5.00),
+}
+
 DEFAULT_BUILDER_SPECS: tuple[tuple[str, str], ...] = (
     ("openrouter", "openai/gpt-4.1-mini"),
-    ("openrouter", "google/gemini-2.5-flash"),
-    ("gemini", "gemini-3.1-flash-lite"),
+    ("openrouter", "qwen/qwen3-coder"),
     ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-3.1-flash-lite"),
     ("gemini", "gemini-3.5-flash-lite"),
 )
 
 DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
-    ("openrouter", "google/gemini-2.5-flash"),
+    ("openrouter", "google/gemini-2.5-flash-lite"),
     ("groq", "openai/gpt-oss-120b"),
     ("openrouter", "openai/gpt-4.1-mini"),
     ("gemini", "gemini-3.1-flash-lite"),
@@ -43,10 +58,16 @@ DEFAULT_EXAMINER_SPECS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_PLANNER_SPECS: tuple[tuple[str, str], ...] = (
     ("openrouter", "openai/gpt-4.1-mini"),
-    ("openrouter", "google/gemini-2.5-flash"),
-    ("gemini", "gemini-3.1-flash-lite"),
+    ("openrouter", "google/gemini-2.5-flash-lite"),
     ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-3.1-flash-lite"),
     ("gemini", "gemini-3.5-flash-lite"),
+)
+
+DEFAULT_CLASSIFIER_SPECS: tuple[tuple[str, str], ...] = (
+    ("openrouter", "openai/gpt-4.1-nano"),
+    ("openrouter", "google/gemini-2.5-flash-lite"),
+    ("groq", "openai/gpt-oss-120b"),
 )
 
 _OPENROUTER_REASONING_TOKENS: tuple[str, ...] = (
@@ -79,6 +100,23 @@ class LLMGatewayError(RuntimeError):
         self.status_code = status_code
         self.retry_after_s = retry_after_s
         super().__init__(f"[{provider}/{model}] {redact_string(message)}")
+
+
+class BudgetExceededError(LLMGatewayError):
+    """Raised when a run reaches its hard USD cost cap (B8: $1.00/run)."""
+
+
+def estimate_cost_usd(provider: str, model: str, prompt_tokens: int, completion_tokens: int, reported_cost: float = 0.0) -> float:
+    """Return provider-reported cost_usd if positive, else compute from published per-1M token pricing."""
+    if reported_cost and reported_cost > 0.0:
+        return float(reported_cost)
+    if provider in ("gemini", "groq") or model.endswith(":free"):
+        return 0.0
+    rates = MODEL_PRICING_PER_M.get(model)
+    if rates is None:
+        return 0.0
+    pin, pout = rates
+    return (max(0, prompt_tokens) * pin + max(0, completion_tokens) * pout) / 1_000_000.0
 
 
 @dataclass(slots=True)
@@ -175,8 +213,9 @@ class LLMGateway:
         keys_path: pathlib.Path | None = None,
         environ: dict[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         max_retries: int = 2,
+        run_budget_usd: float = DEFAULT_RUN_BUDGET_USD,
     ) -> None:
         self.store = store
         env_merged = dict(os.environ if environ is None else environ)
@@ -186,19 +225,35 @@ class LLMGateway:
         self._env = env_merged
         self._transport = transport
         self._timeout = httpx.Timeout(connect=10.0, read=timeout_s, write=15.0, pool=10.0)
-        self._call_wall_timeout_s = max(timeout_s, 65.0)
+        self._call_wall_timeout_s = max(timeout_s, 125.0)
         self._max_retries = max_retries
+        self.run_budget_usd = float(run_budget_usd)
+        self._run_spend_usd: dict[str, float] = {}
         self._provider_locks: dict[str, asyncio.Lock] = {}
         self._last_call_ts: dict[str, float] = {}
         self._min_interval_s: dict[str, float] = {
             "gemini": 3.5,
             "groq": 3.0,
-            "openrouter": 0.3,
+            "openrouter": 0.25,
             "openai": 0.2,
         }
         self._quota_exhausted: set[tuple[str, str]] = set()
         self._degraded_503: dict[tuple[str, str], int] = {}
         self._client: httpx.AsyncClient | None = None
+
+    def get_run_spend_usd(self, run_id: str) -> float:
+        return round(self._run_spend_usd.get(run_id, 0.0), 6)
+
+    def _check_run_budget(self, run_id: str, provider: str, model: str) -> None:
+        if self.run_budget_usd <= 0:
+            return
+        spent = self._run_spend_usd.get(run_id, 0.0)
+        if spent >= self.run_budget_usd:
+            raise BudgetExceededError(
+                provider,
+                model,
+                f"Run {run_id} reached hard USD cap (${spent:.4f} >= ${self.run_budget_usd:.2f})",
+            )
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -238,6 +293,8 @@ class LLMGateway:
             specs = list(DEFAULT_BUILDER_SPECS)
         elif role == "examiner":
             specs = list(DEFAULT_EXAMINER_SPECS)
+        elif role == "classifier":
+            specs = list(DEFAULT_CLASSIFIER_SPECS)
         else:
             specs = list(DEFAULT_PLANNER_SPECS)
         available = [(p, m) for p, m in specs if self.has_provider(p)]
@@ -325,6 +382,8 @@ class LLMGateway:
                             }
                         )
                     return parsed, resp
+                except BudgetExceededError:
+                    raise
                 except json.JSONDecodeError as exc:
                     last_err = exc
                     logger.warning("Stage %s %s/%s malformed JSON (try %d): %s", stage, provider, model, json_try + 1, exc)
@@ -337,6 +396,50 @@ class LLMGateway:
             candidates[-1][0] if candidates else "none",
             candidates[-1][1] if candidates else "none",
             f"All stage candidates failed for {stage}: {last_err}",
+        )
+
+    async def classify_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        run_id: str,
+        order_id: str | None = None,
+        stage: str = "intent_classify",
+        timeout_s: float = 10.0,
+        max_tokens: int = 512,
+    ) -> tuple[Any, LLMResponse]:
+        """Fast-cheap runtime intent classification (B1: temperature=0, 10s timeout, 1 retry, strict JSON)."""
+        candidates = self.resolve_stage_specs("classifier")
+        last_err: Exception | None = None
+        for provider, model in candidates:
+            try:
+                resp = await self.chat_turn(
+                    provider=provider,
+                    model=model,
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    tools=None,
+                    json_mode=True,
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                    run_id=run_id,
+                    order_id=order_id,
+                    stage=stage,
+                    harness="intent-classifier",
+                    wall_timeout_s=timeout_s,
+                    max_retries_override=2,  # initial attempt + 1 retry
+                )
+                return parse_json_payload(resp.text), resp
+            except BudgetExceededError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                continue
+        raise LLMGatewayError(
+            candidates[-1][0] if candidates else "none",
+            candidates[-1][1] if candidates else "none",
+            f"All classifier candidates failed: {last_err}",
         )
 
     async def chat_turn(
@@ -354,13 +457,19 @@ class LLMGateway:
         order_id: str | None = None,
         stage: str = "llm_turn",
         harness: str = "builtin-coder",
+        wall_timeout_s: float | None = None,
+        max_retries_override: int | None = None,
     ) -> LLMResponse:
         """Execute ONE turn against a pinned provider/model (never switches provider mid-thread)."""
+        self._check_run_budget(run_id, provider, model)
         started_at = utc_now_iso()
         t0 = time.monotonic()
         last_exc: Exception | None = None
+        retries = self._max_retries if max_retries_override is None else max(1, int(max_retries_override))
+        call_timeout = self._call_wall_timeout_s if wall_timeout_s is None else float(wall_timeout_s)
 
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, retries + 1):
+            self._check_run_budget(run_id, provider, model)
             await self._rate_limit(provider)
             try:
                 if provider == "gemini":
@@ -387,9 +496,13 @@ class LLMGateway:
                 else:
                     raise LLMGatewayError(provider, model, f"Unsupported provider {provider!r}")
 
-                resp = await asyncio.wait_for(coro, timeout=self._call_wall_timeout_s)
+                resp = await asyncio.wait_for(coro, timeout=call_timeout)
                 self._degraded_503.pop((provider, model), None)
 
+                resp.cost_usd = estimate_cost_usd(
+                    provider, model, resp.prompt_tokens, resp.completion_tokens, resp.cost_usd
+                )
+                self._run_spend_usd[run_id] = self._run_spend_usd.get(run_id, 0.0) + resp.cost_usd
                 resp.duration_ms = int((time.monotonic() - t0) * 1000)
                 if self.store is not None:
                     self.store.append_ledger_log(
@@ -407,12 +520,16 @@ class LLMGateway:
                             "prompt_tokens": resp.prompt_tokens,
                             "completion_tokens": resp.completion_tokens,
                             "total_tokens": resp.total_tokens,
-                            "cost_usd": resp.cost_usd,
+                            "cost_usd": round(resp.cost_usd, 6),
+                            "run_spend_usd": self.get_run_spend_usd(run_id),
+                            "run_budget_usd": self.run_budget_usd,
                             "tool_call_count": len(resp.tool_calls),
                             "attempt": attempt,
                         },
                     )
                 return resp
+            except BudgetExceededError:
+                raise
             except LLMGatewayError as exc:
                 last_exc = exc
                 msg_low = str(exc).lower()
@@ -425,7 +542,7 @@ class LLMGateway:
                 if exc.status_code == 503:
                     self._degraded_503[(provider, model)] = self._degraded_503.get((provider, model), 0) + 1
                 retryable = exc.status_code in (429, 500, 502, 503, 504)
-                if retryable and attempt < self._max_retries:
+                if retryable and attempt < retries:
                     delay = (
                         min(12.0, max(1.0, exc.retry_after_s))
                         if exc.retry_after_s is not None
@@ -435,12 +552,14 @@ class LLMGateway:
                     continue
                 break
             except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
-                last_exc = LLMGatewayError(provider, model, f"Wall/read timeout after {self._call_wall_timeout_s}s: {exc}")
+                last_exc = LLMGatewayError(provider, model, f"Wall/read timeout after {call_timeout}s: {exc}")
+                if attempt < retries and wall_timeout_s is not None:
+                    continue
                 # Fail over quickly to the next candidate at stage boundary rather than stalling on a slow model
                 break
             except httpx.TransportError as exc:
                 last_exc = LLMGatewayError(provider, model, f"Network/transport error: {exc}")
-                if attempt < self._max_retries:
+                if attempt < retries:
                     await asyncio.sleep(min(8.0, 1.5 ** attempt))
                     continue
                 break

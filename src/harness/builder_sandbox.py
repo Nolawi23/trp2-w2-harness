@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -379,42 +380,48 @@ class DeterministicScaffolder:
         # Copy pristine SDK templates (SHA-256 verified by ReleaseGate)
         sdk_hashes = copy_sdk_to_product(product_root)
 
-        # Ensure starter domain files exist on initial scaffold (never overwrite existing v1 domain code on v2!)
+        # Ensure pristine scaffold handler + starter rules module exist (never overwrite existing v1 domain rules on v2!)
         app_dir = product_root / "app"
         tests_dir = product_root / "tests"
         tests_dir.mkdir(parents=True, exist_ok=True)
         if not (app_dir / "handler.py").exists():
             (app_dir / "handler.py").write_text(
-                '"""Generated domain handler implementing handle_deliver and handle_webhook.\n\n'
-                "EXACT RUNTIME CONTRACT (do NOT guess field names!):\n"
-                "  handle_deliver(event, ctx) receives:\n"
-                "    event = {\n"
-                '      "product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str,\n'
-                '      "policy_version": str, "payload": dict  # e.g. payload["ticket_id"], payload["order_id"]\n'
-                "    }\n"
-                "  handle_webhook(event, ctx) receives:\n"
-                '    event = {"outbox_id": int, "webhook_id": str, "event_type": str, "payload": {"type": str, "data": dict}}\n'
-                "  ProductContext (ctx):\n"
-                "    ctx.product_id, ctx.run_id, ctx.version, ctx.mold (dict)\n"
-                "    await ctx.world.call_tool(tool_name, args_dict)  # ASYNC\n"
-                "    ctx.make_idempotency_key(operation, entity_id, sub_id=None)  # SYNC (version-free!)\n"
-                "    ctx.strip_prompt_injection(raw_text) -> (clean_text, detected, note)  # SYNC\n"
-                "    ctx.days_between(start_date_or_iso, virtual_now_iso) -> int | None  # SYNC, tz-safe!\n"
-                "    ctx.state.* methods are ALL SYNCHRONOUS (never await!):\n"
-                "      ctx.state.get_entity_decision(entity_id) -> dict | None\n"
-                "      ctx.state.save_entity_decision(entity_id=..., policy_version=..., action=..., amount_cents=..., target_status=..., deliver_status=..., summary=..., rules=[...])\n"
-                "      ctx.state.save_approval_intent(intent_key=..., ticket_id=..., order_id=..., line_id=..., policy_version=..., action=..., amount_cents=..., reason=..., rules=[...])\n"
-                "      ctx.state.bind_approval_id(intent_key=..., approval_id=...)\n"
-                "      ctx.state.get_pending_approval(approval_id) -> dict | None\n"
-                "      ctx.state.find_pending_approval_by_subject(subject) -> dict | None\n"
-                "      ctx.state.mark_approval_decided(approval_id, status)\n"
-                '"""\n'
-                "from typing import Any\n"
-                "from app.server import ProductContext\n\n"
+                '"""Pristine scaffold handler delegating to app.runtime_engine (generic factory runtime)."""\n\n'
+                "from __future__ import annotations\n\n"
+                "from typing import Any\n\n"
+                "from app import runtime_engine\n"
+                "from app.server import ProductContext\n\n\n"
                 "async def handle_deliver(event: dict[str, Any], ctx: ProductContext) -> dict[str, Any]:\n"
-                '    return {"status": "deferred", "summary": "Not implemented yet"}\n\n'
+                "    return await runtime_engine.handle_deliver(event, ctx)\n\n\n"
                 "async def handle_webhook(event: dict[str, Any], ctx: ProductContext) -> dict[str, Any]:\n"
-                '    return {"ok": True, "processed": True}\n',
+                "    return await runtime_engine.handle_webhook(event, ctx)\n",
+                encoding="utf-8",
+            )
+        if not (app_dir / "rules.py").exists():
+            (app_dir / "rules.py").write_text(
+                '"""Generated in-run pure rules module (reads all values from mold; zero world I/O)."""\n\n'
+                "from __future__ import annotations\n\n"
+                "from typing import Any\n\n\n"
+                "def decide(\n"
+                "    *,\n"
+                "    ticket: dict[str, Any],\n"
+                "    order: dict[str, Any],\n"
+                "    subscription: dict[str, Any],\n"
+                "    payments: dict[str, Any],\n"
+                "    cutoffs: dict[str, Any],\n"
+                "    duplicate_tickets: list[str],\n"
+                "    classification: dict[str, Any],\n"
+                "    virtual_now: str,\n"
+                "    mold: dict[str, Any],\n"
+                ") -> dict[str, Any]:\n"
+                '    return {"deliver_status": "handled", "summary": "Not implemented yet", "rules_applied": [], "actions": []}\n\n\n'
+                "def decide_schedule(\n"
+                "    *,\n"
+                "    event: dict[str, Any],\n"
+                "    stats: dict[str, Any],\n"
+                "    mold: dict[str, Any],\n"
+                ") -> dict[str, Any]:\n"
+                '    return {"deliver_status": "handled", "summary": "Schedule acknowledged", "rules_applied": [], "actions": []}\n',
                 encoding="utf-8",
             )
 
@@ -614,90 +621,97 @@ def _compact_mold_for_coder(mold: dict[str, Any]) -> dict[str, Any]:
         "product_id": mold.get("product_id"),
         "version": mold.get("version"),
         "client_name": mold.get("client_name"),
+        "virtual_now": mold.get("virtual_now"),
         "money_unit": mold.get("money_unit"),
         "timezone": mold.get("timezone"),
         "pin_existing_entities": mold.get("pin_existing_entities", True),
         "side_effect_order": mold.get("side_effect_order"),
         "approval": mold.get("approval"),
+        "params": mold.get("params"),
+        "intents": mold.get("intents"),
+        "valid_ticket_statuses": mold.get("valid_ticket_statuses"),
         "reply_style": mold.get("reply_style"),
+        "event_kinds": mold.get("event_kinds"),
         "rules": mold.get("rules"),
         "defaults": mold.get("defaults"),
         "change_diff": mold.get("change_diff"),
+        "app_tool_names": [t["name"] for t in tools if t.get("name")],
         "world_tools": {
             "app_tool_names": [t["name"] for t in tools if t.get("name")],
-            "app_tools": tools,
         },
     }
-    if mold.get("practice_samples"):
-        out["practice_samples"] = mold["practice_samples"]
     return out
 
 
-_CODEGEN_TEXT_SYSTEM = """You are `builtin-coder`, a senior Python software engineer writing deterministic production code for an isolated product workspace.
+_CODEGEN_TEXT_SYSTEM = """You are `builtin-coder`, a senior Python engineer writing a small, 100% pure, deterministic rules module (`app/rules.py`) for an isolated product workspace.
 
 OUTPUT FORMAT (STRICT — NO JSON WRAPPING!):
-Output each file as a fenced block prefixed by an exact header line:
-=== FILE: app/policy_engine.py ===
+Output ONLY `app/rules.py` as ONE fenced block:
+=== FILE: app/rules.py ===
 ```python
-# complete python source
+# complete pure python source
 ```
-=== FILE: app/extractor.py ===
-```python
-# complete python source
-```
-NEVER wrap Python files inside JSON strings. Only output files under `app/` or `tests/`.
+NEVER edit SDK files, `app/handler.py`, or tests (the generic scaffold in `app/runtime_engine.py` already handles all world RPCs, retries, per-subject locking, money guards, idempotency keys, approval webhooks, dedupe, and stats, and `tests/test_sdk_smoke.py` verifies the contract!).
 
-EXACT RUNTIME CONTRACT (MUST FOLLOW 100%):
-1. NEVER modify SDK files (`app/server.py`, `app/world_rpc.py`, `app/state_client.py`, `app/prompt_guard.py`, `app/__init__.py`).
-2. STRICT TWO-PHASE ARCHITECTURE (SAFETY-CRITICAL — ZERO UNSAFE MONEY MOVES):
-   - `app/policy_engine.py` MUST be 100% PURE Python (ZERO `ctx.world.call_tool` calls!). It takes extracted ticket/order/history data + `mold` + `virtual_now`, evaluates EVERY SINGLE rule in `mold["rules"]` in priority order (including all fees, deductions, bonuses, caps, and thresholds), and returns a pure decision dict (action, net amount_cents after all deductions/caps, line_id(s), requires_approval, rules, reason).
-   - `app/handler.py` ONLY orchestrates I/O: (a) read world data -> (b) call pure `policy_engine` -> (c) if escalation or identification needed, handle with ZERO money calls -> (d) if `requires_approval` (above threshold), save approval intent + request approval + return `deferred` with ZERO money calls -> (e) ONLY execute money tools if NO escalation AND NO approval is needed (or inside `handle_webhook` AFTER `approval.decided` = approved!). NEVER call a refund/credit tool inside a loop before checking the approval threshold!
-   - IMPLEMENT EVERY SINGLE RULE in `mold["rules"]` completely and deterministically! NEVER write generic placeholders or skip rules (especially fee deductions, caps, and escalations). NEVER silently swallow exceptions with `except Exception: pass` around parsing!
-3. `handle_deliver(event, ctx)` receives:
-   `event = {"product_id": str, "request_id": str, "kind": str, "virtual_now": ISO str, "policy_version": str, "payload": dict}`
-   - `event["kind"]` is the domain event type (e.g. `"ticket.created"`, `"schedule.packing_report"`, `"schedule.daily_summary"` — NEVER literally `"deliver"`!).
-   - If `kind.startswith("schedule.")`: check if `mold["rules"]` or `world_tools` defines a matching scheduled-job tool (for example, `kitchen_file_packing_report` for `schedule.packing_report` using `payload.get("week")` and idempotency key `ctx.make_idempotency_key("schedule", kind, str(payload.get("week") or event["request_id"]))`). Execute it idempotently if applicable and return `{"status": "handled", "served_by_version": ctx.version, "summary": ...}`!
-   - Otherwise, read fields from `payload = event.get("payload") or {}` (e.g. `payload.get("ticket_id")`, `payload.get("order_id")`) and time from `event["virtual_now"]` (NO `ctx.virtual_now`!).
-   - STRICT `deliver_status` SEMANTICS: return `"handled"` for ALL completed tickets — INCLUDING declines, allergen blocks, escalations, missing-info/photo requests, and merges! Return `"deferred"` ONLY when waiting on an async `teamchat_request_approval` webhook! NEVER return `"rejected"` for business-rule declines/escalations!
-   - STRICT STATUS ENUM COMPLIANCE: inspect `helpdesk_set_status` / `helpdesk_set_ticket_status` `props.status.enum` in `mold["world_tools"]["app_tools"]` and ONLY pass status strings that exist in that exact enum (e.g. if enum is `["open", "pending", "solved", "closed"]`, use `"pending"` when waiting on customer info/photo, `"open"` when escalating/deferring to a person, `"solved"` when resolved, NEVER `"with_person"` or `"waiting_on_customer"`!).
-   - Read live Mold settings from `ctx.mold` (`ctx.mold["world_tools"]["app_tool_names"]`, `ctx.mold["approval"]`, `ctx.mold["reply_style"]`, etc. — note `app_tools` lives under `ctx.mold["world_tools"]`, NOT top-level `ctx.mold["app_tools"]`!).
-4. `handle_webhook(event, ctx)` receives:
-   `event = {"outbox_id": int, "webhook_id": str, "event_type": str, "payload": {"type": str, "data": dict}}`
-5. ALL `ctx.state.*` methods are SYNCHRONOUS (NEVER `await` them!):
-   - `ctx.state.get_entity_decision(entity_id) -> dict | None`
-   - `ctx.state.save_entity_decision(entity_id=..., policy_version=..., action=..., amount_cents=..., target_status=..., deliver_status=..., summary=..., rules=[...])`
-   - `ctx.state.save_approval_intent(intent_key=..., ticket_id=..., order_id=..., line_id=..., policy_version=..., action=..., amount_cents=..., reason=..., rules=[...])`
-   - `ctx.state.bind_approval_id(intent_key=..., approval_id=...)`
-   - `ctx.state.get_pending_approval(approval_id) -> dict | None`
-   - `ctx.state.find_pending_approval_by_subject(subject) -> dict | None`
-   - `ctx.state.mark_approval_decided(approval_id, status)`
-6. `ctx.strip_prompt_injection(raw_text)` RETURNS A 3-TUPLE:
-   `clean_text, injection_detected, injection_note = ctx.strip_prompt_injection(raw_text)`
-   ALWAYS unpack all 3 elements — NEVER treat its return value as a `str`!
-   AND for calendar-day differences, ALWAYS use `ctx.days_between(start_date_or_iso, event["virtual_now"])` (SYNC, returns `int | None`, timezone-aware using `ctx.mold["timezone"]`, day 0 = delivery day)! NEVER subtract a naive `YYYY-MM-DD` `datetime` from an aware `...Z` `datetime` (that raises `TypeError`!).
-7. ONLY `await ctx.world.call_tool(tool_name, args_dict)` is ASYNC!
-   - Use ONLY exact tool names & parameter names listed in `mold["world_tools"]["app_tools"]` (NEVER invent names like `slack_request_approval`!).
-   - Fetch ALL relevant read-only records when those tools exist in `world_tools`: e.g. `helpdesk_get_ticket`, `orders_get` (or `payments_get_order`), `payments_get` (for paid/refunded/credited/remaining), `orders_get_subscription` (if subscription_id exists), and `kitchen_get_cutoffs` (if cutoffs apply).
-   - Handle BOTH order-level `total`/`paid`/`remaining` AND `lines` dict/list (`{"L1": {...}, "SHIP": {...}}` or `[{...}]`) so money arithmetic works whether `orders_get` returns line items OR order-level totals!
-   - READ `mold["practice_samples"]` CAREFULLY and match its EXACT JSON field names.
-   - Defensively unwrap optional wrappers:
-     * ticket text: `raw_text = tk.get("text") or (tk.get("ticket") or {}).get("text") or ""`
-     * ticket meta: `tk_meta = tk.get("ticket") if isinstance(tk.get("ticket"), dict) else tk`
-     * order object: `order = od.get("order") if isinstance(od.get("order"), dict) else od`
-   - NEVER wrap mutating world calls (`payments_refund`, `payments_issue_credit`, `teamchat_request_approval`, `helpdesk_reply`, `helpdesk_set_status`, `subscription_*`, `orders_update_address`, `kitchen_file_packing_report`) in bare `except Exception: pass`! Let unexpected tool errors surface (except known domain errors you explicitly handle, like `ticket_merged` or `out_of_stock` or `exceeds_remaining`).
-   - NEVER call any `*_get_*` tool with an empty/None ID! If `order_id` is empty/None on the event payload, check `tk_meta.get("order_id")`, parse any order ID from `clean_text`, or call a `*_find_*` / `orders_search` lookup tool with customer/email if available.
-   - Use `ctx.make_idempotency_key(op, entity_id, sub_id=None)` for ALL mutating calls (NEVER include `request_id` or `ctx.version`).
-8. EXACT ARITHMETIC & SAFETY:
-   - Use `Decimal` (`ROUND_HALF_UP`) or exact integer cents (`money_unit`), NEVER floats for money.
-   - ALWAYS compute elapsed days from `event["virtual_now"]` via `ctx.days_between(...)` (or compare `.date()` objects in the Mold timezone; day of delivery = day 0).
-   - Read approval channel safely as `channel = str((ctx.mold.get("approval") or {}).get("channel") or "").lstrip("#")` (NEVER call `.lstrip()` on the `approval` dict!).
-   - Before calling approval tool: call `ctx.state.save_approval_intent(...)`, call the exact approval tool from `world_tools` with exact required args (e.g., `channel`, `subject`, `amount`, `reason`, `idempotency_key`), call `ctx.state.bind_approval_id(...)`, post internal note if tool exists, save entity decision with `deliver_status="deferred"`, and return `{"status": "deferred", "served_by_version": ctx.version, "summary": ...}` (do NOT mark ticket `solved` or `with_person` yet!).
-   - On `handle_deliver` re-send (existing `ctx.state.get_entity_decision(entity_id)`): immediately return `{"status": prior["deliver_status"], "served_by_version": ctx.version, "summary": prior["summary"]}` with ZERO world tool calls!
-   - On `handle_webhook` `approval.decided`: look up pending approval by `approval_id` (or `subject`); if None return `{"ok": False, "retry": True}`; if already decided (`status not in ("pending", "intent_pending")`) return `{"ok": True, "duplicate": True}`; if approved execute deferred money/label/reply/status calls idempotently, call `ctx.state.mark_approval_decided(ap_id, "approved")`, update `save_entity_decision` with `deliver_status="handled"`."""
+CRITICAL DESIGN CONTRACT FOR `app/rules.py` (B3):
+1. ZERO HARDCODED CLIENT VALUES:
+   - Read EVERY threshold, operator (`>=` vs `>`), channel name, customer prefix, cutoff schedule, refund-vs-credit policy, timezone, status enum, and reply signature strictly from `mold` (`mold["params"]`, `mold["approval"]`, `mold["reply_style"]`, `mold["timezone"]`, `mold["valid_ticket_statuses"]`) and `cutoffs`!
+   - That way, when a change order hot-swaps a new Mold (`v2.0.0`), the SAME `app/rules.py` immediately enforces the new threshold/operator/policy/cutoffs with ZERO code changes!
+2. USE THE PRE-BUILT GENERIC SDK HELPERS IN `app.policy_helpers` (DO NOT RE-IMPLEMENT THEM!):
+   ```python
+   from app.policy_helpers import (
+       find_matching_approval_rule,    # (*, mold, customer, action_scope, amount_minor=0) -> dict | None
+       format_packing_report_summary,  # (*, stats, cutoffs_map=None) -> str
+       has_allergen_conflict,          # (declared_allergens, meal_name, ticket_text="") -> bool
+       iso_week_of,                    # (dt) -> "YYYY-Www"
+       localize_iso,                   # (virtual_now, tz_name) -> datetime
+       resolve_effective_week,         # (*, virtual_now, delivery_day, requested_week, cutoffs_map, tz_name) -> (week_str, after_cutoff)
+       resolve_item_amount,            # (*, ticket_text, order, subscription, payments, item_count=1) -> int
+       shift_iso_week,                 # (week_str, delta_weeks) -> str
+   )
+   ```
+   Using these verified generic helpers keeps `app/rules.py` concise (~90-140 lines!), bug-free, and 100% Mold-driven!
+3. EXACT PURE INTERFACE & INPUT KEYS:
+   - `decide(*, ticket, order, subscription, payments, cutoffs, duplicate_tickets, classification, virtual_now, mold) -> dict[str, Any]`
+     * `ticket`: `{"ticket_id", "order_id", "customer", "email", "text", "injection_detected", "merged_into", "status"}`
+     * `order`: `{"order_id", "customer", "total", "paid", "remaining", "meal_price", "meals", "lines", "delivery_day", "address", "subscription_id"}`
+     * `subscription`: `{"subscription_id", "customer", "status", "delivery_day", "allergens", "meals"}`
+     * `payments`: `{"order_id", "paid", "refunded", "credited", "remaining"}` (dict, NOT list!)
+     * `classification`: `{"intent": str, "slots": {"has_photo": bool, "target_week": str|None, "week": str|None, "until_week": str|None, "new_address": str|None, "address": str|None, "meal": str|None, "item_count": int}}`
+     * `app_tool_names = mold.get("app_tool_names") or (mold.get("world_tools") or {}).get("app_tool_names") or []`
+   - `decide_schedule(*, event, stats, mold) -> dict[str, Any]`
+4. RETURN FORMAT:
+   `{"deliver_status": "handled"|"deferred", "summary": str, "rules_applied": list[str], "record_stat": {"kind": "skip|pause|swap|cancel|address", "delivery_day": str, "week": str}|None, "actions": [...]}`
+   SUPPORTED ACTIONS:
+   - `{"type": "merge", "ticket_id": tid, "into_ticket_id": orig_tid}` (ONLY action for duplicates — NO reply, NO money!)
+   - `{"type": "request_approval", "channel": approval_rule["channel"], "subject": tid, "amount": int_minor, "reason": str, "deferred_actions": [...], "rejected_actions": [...], "record_stat": dict|None}` (**CRITICAL:** ALWAYS pass `channel=approval_rule["channel"]` from the matched rule — NEVER hardcode or fall back to `mold["approval"]["channel"]`, or prefix/VIP/office rules will go to the wrong channel! Sets `deliver_status: "deferred"`, ALWAYS put `[action, reply, set_status(solved)]` in `deferred_actions` and `[reply, set_status(open)]` in `rejected_actions`!)
+   - `{"type": "refund", "order_id": oid, "amount": int_minor, "reason": str}`
+   - `{"type": "issue_credit", "order_id": oid, "amount": int_minor, "reason": str}`
+   - `{"type": "subscription_skip", "subscription_id": sid, "week": "YYYY-Www"}`
+   - `{"type": "subscription_pause", "subscription_id": sid, "until_week": "YYYY-Www"}`
+   - `{"type": "subscription_cancel", "subscription_id": sid}`
+   - `{"type": "subscription_swap", "subscription_id": sid, "meal": meal_name}`
+   - `{"type": "update_address", "order_id": oid, "address": new_addr}`
+   - `{"type": "file_packing_report", "week": week_str, "summary": str}`
+   - `{"type": "reply", "ticket_id": tid, "text": str}`
+   - `{"type": "set_status", "ticket_id": tid, "status": valid_status_from_mold}`
+5. EXACT PRIORITY ORDER IN `decide()`:
+   - **Step 1 — Duplicate tickets:** `if duplicate_tickets and "helpdesk_merge" in app_tool_names:` IMMEDIATELY return `actions=[{"type": "merge", "ticket_id": tid, "into_ticket_id": duplicate_tickets[0]}]` (`deliver_status="handled"`, ZERO money, ZERO reply!).
+   - **Step 2 — Prompt injection check:** If `ticket.get("injection_detected")` and `intent` is `"general"`/`"other"` or no legitimate order issue -> move ZERO money, reply politely, `set_status(solved)`.
+   - **Step 3 — Allergen check on meal swap:** If `intent == "meal_swap"` and `has_allergen_conflict(subscription.get("allergens"), slots.get("meal"), ticket.get("text"))` -> REFUSE swap (ZERO `subscription_swap`!), reply explaining allergen conflict, `set_status(solved)`.
+   - **Step 4 — Spoiled item without photo:** If `intent == "spoiled_item"` and `not slots.get("has_photo")` -> move ZERO money, reply asking for a photo, `set_status(pending)`.
+   - **Step 5 — Resolve effective week & action(s) + approval check via `find_matching_approval_rule`:**
+     * `cutoffs_map = (params.get("cutoffs") or {}).get("value") or (cutoffs.get("cutoffs") if isinstance(cutoffs, dict) else {})`
+     * For `missing_item`: `amt = resolve_item_amount(...)`; `act_kind = missing_policy["action"]` (`"refund"` or `"credit"`). Call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=act_kind, amount_minor=amt)`. If matched -> `request_approval` (`deliver_status="deferred"`). Else execute directly + `reply` + `set_status(solved)`.
+     * For `spoiled_item` (with photo): `amt = resolve_item_amount(...)`; `act_kind = spoiled_policy["with_photo_action"]` (`"credit"` or `"refund"`). Call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=act_kind, amount_minor=amt)`. If matched -> `request_approval`. Else execute (`issue_credit` if `"credit"` else `refund`) + `reply` + `set_status(solved)`.
+     * For `skip` / `pause` / `cancel` / `meal_swap` / `address_change` (also check `subscription_skip`, `subscription_pause`, `subscription_cancel`): compute `(eff_week, after_cutoff) = resolve_effective_week(...)`. ALWAYS call `find_matching_approval_rule(mold=mold, customer=cust, action_scope=intent, amount_minor=0)` FIRST (EVEN IF `new_address` or `meal` slot is None!). If matched (e.g. office/corp prefix) -> `request_approval` (`deliver_status="deferred"`) with the world action (when slots present) + `reply` + `set_status(solved)` in `deferred_actions`! Else execute the world action + `reply` + `set_status(solved)` + `record_stat` (`{"kind": "skip"|"pause"|"swap", "delivery_day": delivery_day, "week": eff_week}`).
+   - **Step 6 — General / unmatched customer inquiry:** ALWAYS emit a polite reply signed with `mold["reply_style"]["signature"]` + `set_status(solved)` (`deliver_status="handled"`, ZERO money) — NEVER return empty `actions=[]` for a customer ticket!
+   - **Step 7 — `decide_schedule`:** If `kitchen_file_packing_report` in `app_tool_names`, compute `week = payload.get("week") or shift_iso_week(iso_week_of(localize_iso(virtual_now, tz)), -1)` and `summary = format_packing_report_summary(stats=stats, cutoffs_map=cutoffs_map)`, emit `{"type": "file_packing_report", "week": week, "summary": summary}`!
+6. KEEP `app/rules.py` UNDER 140 LINES! Output ONLY `=== FILE: app/rules.py ===`!"""
 
 
 _FILE_BLOCK_RE = re.compile(
-    r"(?:===\s*FILE:\s*|#{1,4}\s*(?:File:\s*)?`?|\*\*`?|(?:File|Path):\s*`?)((?:app|tests)/[A-Za-z0-9_./-]+\.py)`?(?:\s*===|\*\*)?[^\n]*\n(?:[^\n`]{0,120}\n){0,2}\s*```(?:python|py)?[ \t]*\r?\n(.*?)```",
+    r"(?:===\s*FILE:\s*|#{1,4}\s*(?:File:\s*)?`?|\*\*`?|(?:File|Path):\s*`?)((?:app|tests)/[A-Za-z0-9_./-]+\.py)`?(?:\s*===|\*\*)?[^\n]*\n(?:[^\n`]{0,120}\n){0,2}\s*```(?:python|py)?[ \t]*\r?\n(.*?)(?:```|\Z)",
     re.DOTALL,
 )
 _INLINE_PATH_FENCE_RE = re.compile(
@@ -747,7 +761,7 @@ class BuiltinCoder:
             if not isinstance(path_str, str) or not isinstance(content, str):
                 continue
             clean_p = path_str.strip().lstrip("./")
-            if clean_p in PROTECTED_SDK_REL_PATHS or clean_p == "tests/test_sdk_smoke.py":
+            if clean_p in PROTECTED_SDK_REL_PATHS or clean_p in ("tests/test_sdk_smoke.py", "app/handler.py"):
                 continue
             if not (clean_p.startswith("app/") or clean_p.startswith("tests/")):
                 continue
@@ -792,7 +806,7 @@ class BuiltinCoder:
                     messages=[{"role": "user", "content": user_prompt}],
                     tools=None,
                     json_mode=False,
-                    max_tokens=12000,
+                    max_tokens=8192,
                     temperature=0.0,
                     run_id=run_id,
                     order_id=order_id,
@@ -802,6 +816,9 @@ class BuiltinCoder:
                 files = _parse_fenced_files(resp.text)
                 if not files:
                     raise ValueError(f"No === FILE: ... === blocks found in output ({len(resp.text)} chars)")
+                for rel, src in files.items():
+                    if rel.endswith(".py"):
+                        ast.parse(src)
                 return files, resp.provider, resp.model
             except Exception as exc:
                 last_err = exc
@@ -843,13 +860,11 @@ class BuiltinCoder:
 
         if is_repair:
             repair_prompt = (
-                f"Repair round {repair_round} for v{version}. Fix ALL failed examiner verdicts without breaking passing rules.\n"
-                f"Output ONLY the modified file(s) using `=== FILE: <path> ===` fenced python blocks.\n\n"
+                f"Repair round {repair_round} for v{version}. Fix ALL failed examiner verdicts in `app/rules.py` without breaking passing rules or hardcoding any client values.\n"
+                f"Output ONLY `=== FILE: app/rules.py ===` in a fenced python block.\n\n"
                 f"FAILED VERDICTS:\n{json.dumps(verdicts, indent=2, ensure_ascii=False)}\n\n"
-                f"MOLD RULES, TOOLS & PRACTICE SAMPLES:\n{json.dumps({'version': compact_mold['version'], 'rules': compact_mold['rules'], 'approval': compact_mold['approval'], 'reply_style': compact_mold['reply_style'], 'change_diff': compact_mold['change_diff'], 'world_tools': compact_mold['world_tools'], 'practice_samples': compact_mold.get('practice_samples')}, ensure_ascii=False)}\n\n"
-                f"CURRENT app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 8000)}\n```\n\n"
-                f"CURRENT app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 12000)}\n```\n\n"
-                f"CURRENT app/handler.py:\n```python\n{_read_existing('app/handler.py', 12000)}\n```\n"
+                f"MOLD:\n{json.dumps(compact_mold, ensure_ascii=False)}\n\n"
+                f"CURRENT app/rules.py:\n```python\n{_read_existing('app/rules.py', 14000)}\n```\n"
             )
             bundle, last_provider, last_model = await self._generate_files(
                 user_prompt=repair_prompt,
@@ -861,77 +876,39 @@ class BuiltinCoder:
             turns_used += 1
             self._apply_file_bundle(sandbox, bundle)
         else:
-            existing_pe = _read_existing("app/policy_engine.py", 9000)
-            existing_ex = _read_existing("app/extractor.py", 5000)
-            existing_hn = _read_existing("app/handler.py", 9000)
-            is_update = bool(existing_pe and existing_hn and "Not implemented yet" not in existing_hn)
+            existing_rules = _read_existing("app/rules.py", 14000)
+            is_update = bool(existing_rules and "Not implemented yet" not in existing_rules)
 
-            # Step 1: Generate/update app/policy_engine.py & app/extractor.py
+            # Single focused codegen step: generate ONLY app/rules.py!
             step1_prompt = (
-                f"{'Update' if is_update else 'Write complete deterministic'} `app/policy_engine.py` and `app/extractor.py` for v{version}.\n"
-                f"Implement EVERY SINGLE rule in mold['rules'] accurately.\n"
+                f"{'Update' if is_update else 'Write complete pure deterministic'} `app/rules.py` for v{version}.\n"
+                f"Implement EVERY SINGLE rule in mold['rules'] and mold['params'] accurately, reading ALL values from `mold` (zero hardcoded thresholds, channels, prefixes, cutoffs, or signatures).\n"
+                f"Output ONLY `=== FILE: app/rules.py ===` in a fenced python block.\n"
                 f"MOLD:\n{json.dumps(compact_mold, ensure_ascii=False)}\n"
             )
             if is_update:
-                step1_prompt += (
-                    f"\nEXISTING app/policy_engine.py:\n```python\n{existing_pe}\n```\n"
-                    f"\nEXISTING app/extractor.py:\n```python\n{existing_ex}\n```\n"
-                )
+                step1_prompt += f"\nEXISTING app/rules.py:\n```python\n{existing_rules}\n```\n"
             b1, last_provider, last_model = await self._generate_files(
                 user_prompt=step1_prompt,
                 run_id=run_id,
                 order_id=order_id,
-                stage=f"{stage_name}_core",
+                stage=f"{stage_name}_rules",
                 specs_override=specs_override,
             )
             turns_used += 1
             self._apply_file_bundle(sandbox, b1)
 
-            # Step 2: Generate/update app/handler.py & tests/test_product_unit.py
-            step2_mold = {
-                "product_id": compact_mold["product_id"],
-                "version": compact_mold["version"],
-                "approval": compact_mold["approval"],
-                "reply_style": compact_mold["reply_style"],
-                "side_effect_order": compact_mold["side_effect_order"],
-                "rules": compact_mold["rules"],
-                "world_tools": compact_mold["world_tools"],
-                "practice_samples": compact_mold.get("practice_samples"),
-                "change_diff": compact_mold.get("change_diff"),
-            }
-            step2_prompt = (
-                f"Write complete `app/handler.py` (calling `app/policy_engine.py` & `app/extractor.py`, handling ALL deliver kinds including `ticket.created` and `schedule.*`, and `approval.decided` webhooks) "
-                f"and `tests/test_product_unit.py` (testing policy math + async `handle_deliver` & `handle_webhook`) for v{version}.\n\n"
-                f"MOLD SUMMARY:\n{json.dumps(step2_mold, ensure_ascii=False)}\n\n"
-                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 12000)}\n```\n\n"
-                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 8000)}\n```\n"
-            )
-            if is_update:
-                step2_prompt += f"\nEXISTING app/handler.py:\n```python\n{existing_hn}\n```\n"
-            b2, last_provider, last_model = await self._generate_files(
-                user_prompt=step2_prompt,
-                run_id=run_id,
-                order_id=order_id,
-                stage=f"{stage_name}_handler",
-                specs_override=specs_override,
-            )
-            turns_used += 1
-            self._apply_file_bundle(sandbox, b2)
-
-        # Step 3: Run sandboxed pytest (`python -I`) + up to 2 compact self-fix rounds if unit tests fail
+        # Run sandboxed pytest (`python -I`) + up to 2 compact self-fix rounds if smoke/contract tests fail
         check = sandbox.run_product_tests("tests")
         tests_passed = bool(check.get("ok"))
         for fix_idx in range(1, 3):
             if tests_passed:
                 break
             fix_prompt = (
-                f"Unit tests failed (fix attempt {fix_idx}). Return ONLY the fixed file(s) with `=== FILE: <path> ===` (do NOT weaken tests/test_sdk_smoke.py!).\n\n"
+                f"Contract tests failed (fix attempt {fix_idx}). Return ONLY the fixed `=== FILE: app/rules.py ===` (do NOT modify app/handler.py or tests/test_sdk_smoke.py!).\n\n"
                 f"PYTEST STDOUT:\n{str(check.get('stdout') or '')[-2500:]}\n"
                 f"PYTEST STDERR:\n{str(check.get('stderr') or '')[-1000:]}\n\n"
-                f"app/extractor.py:\n```python\n{_read_existing('app/extractor.py', 5000)}\n```\n\n"
-                f"app/policy_engine.py:\n```python\n{_read_existing('app/policy_engine.py', 8000)}\n```\n\n"
-                f"app/handler.py:\n```python\n{_read_existing('app/handler.py', 8000)}\n```\n\n"
-                f"tests/test_product_unit.py:\n```python\n{_read_existing('tests/test_product_unit.py', 4500)}\n```\n"
+                f"app/rules.py:\n```python\n{_read_existing('app/rules.py', 14000)}\n```\n"
             )
             bf, last_provider, last_model = await self._generate_files(
                 user_prompt=fix_prompt,

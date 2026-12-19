@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 from typing import Any
 
@@ -34,7 +35,17 @@ _TRANSIENT_TOKENS: tuple[str, ...] = (
     "rate_limit",
 )
 
-_RETRY_BACKOFF_S: tuple[float, ...] = (0.4, 0.8, 1.5, 2.0)
+_RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0, 2.0)
+_RETRY_AFTER_CAP_S = 8.0  # stay well inside the per-delivery guard
+
+
+def _retry_delay(attempt: int, retry_after_s: float | None = None) -> float:
+    """Growing wait with up to 25 % jitter; a server Retry-After (bounded) is a floor."""
+    step = _RETRY_BACKOFF_S[min(attempt, len(_RETRY_BACKOFF_S) - 1)]
+    delay = step + step * 0.25 * random.random()
+    if retry_after_s and retry_after_s > 0:
+        delay = max(delay, min(float(retry_after_s), _RETRY_AFTER_CAP_S))
+    return delay
 
 
 def make_idempotency_key(
@@ -164,7 +175,7 @@ class WorldRPC:
         mcp_url: str,
         app_token: str | None,
         allowed_tools: set[str] | frozenset[str] | list[str],
-        timeout_s: float = 15.0,
+        timeout_s: float = 8.0,
     ) -> None:
         self.mcp_url = mcp_url.strip()
         self._app_token = (app_token or "").strip() or None
@@ -202,7 +213,12 @@ class WorldRPC:
         if sid:
             self._session_id = sid
         if resp.status_code in (429, 502, 503, 504):
-            raise WorldRPCError(method, str(resp.status_code), f"HTTP {resp.status_code}: {resp.text[:200]}")
+            err = WorldRPCError(method, str(resp.status_code), f"HTTP {resp.status_code}: {resp.text[:200]}")
+            try:
+                err.retry_after_s = float(resp.headers.get("retry-after") or 0) or None  # type: ignore[attr-defined]
+            except ValueError:
+                err.retry_after_s = None  # type: ignore[attr-defined]
+            raise err
         if resp.status_code >= 400:
             raise WorldRPCError(method, f"http_{resp.status_code}", resp.text[:300])
 
@@ -241,7 +257,7 @@ class WorldRPC:
             except Exception as exc:
                 last_exc = exc
                 if _is_transient(exc) and attempt < len(_RETRY_BACKOFF_S):
-                    await asyncio.sleep(_RETRY_BACKOFF_S[attempt])
+                    await asyncio.sleep(_retry_delay(attempt, getattr(exc, "retry_after_s", None)))
                     continue
                 raise
         assert last_exc is not None

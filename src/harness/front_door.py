@@ -16,6 +16,7 @@ from harness.config import (
     VALID_ORDER_KINDS,
     HarnessConfig,
 )
+from harness.backoff import backoff_delay
 from harness.contract_worker import ContractCheckOrderWorker, OrderRunner
 from harness.redaction import redact_data, redact_string
 from harness.storage import StateStore, utc_now_iso
@@ -23,7 +24,9 @@ from harness.storage import StateStore, utc_now_iso
 logger = logging.getLogger(__name__)
 
 DELIVER_GUARD_MS = 50_000
-DEFERRED_GUARD_SUMMARY = "handed to a person; no money moved"
+DEFERRED_GUARD_SUMMARY = "deferred: still in progress; the ticket is finished and updated in the background"
+DEFERRED_FINISH_MAX_ATTEMPTS = 4
+DEFERRED_FINISH_TIMEOUT_S = 30.0
 
 DeliverHandler = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 
@@ -114,6 +117,56 @@ class FrontDoor:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    def _finish_deferred(
+        self,
+        first_task: "asyncio.Future[Any] | None",
+        *,
+        arguments: dict[str, Any],
+        served_version: str,
+        run_id: str,
+        request_id: str,
+        ticket_id: str | None,
+    ) -> None:
+        """A 'deferred' reply is not done: finish the delivery in the background and ledger the outcome.
+
+        Re-dispatch is safe: products key side effects on subject + action (never request_id).
+        """
+        handler = self.deliver_handler
+
+        async def _run() -> None:
+            outcome: dict[str, Any] | None = None
+            last_err = ""
+            attempts = 0
+            if first_task is not None:
+                attempts = 1
+                try:
+                    outcome = await first_task
+                except BaseException as exc:  # noqa: BLE001 - logged, then retried
+                    last_err = f"{type(exc).__name__}: {exc}"
+            while outcome is None and handler is not None and attempts < DEFERRED_FINISH_MAX_ATTEMPTS:
+                if attempts:
+                    await asyncio.sleep(backoff_delay(attempts))
+                attempts += 1
+                try:
+                    outcome = await asyncio.wait_for(handler(arguments, served_version), timeout=DEFERRED_FINISH_TIMEOUT_S)
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"{type(exc).__name__}: {exc}"
+            self.store.append_ledger_log(
+                run_id=run_id,
+                stage="deferred_finish",
+                status="ok" if outcome is not None else "error",
+                details={
+                    "request_id": request_id,
+                    "ticket_id": ticket_id,
+                    "served_by_version": served_version,
+                    "attempts": attempts,
+                    "final_status": str((outcome or {}).get("status") or "") if isinstance(outcome, dict) else "",
+                },
+                error=None if outcome is not None else redact_string(last_err)[:300],
+            )
+
+        self._track_task(_run())
 
     async def drain_background_tasks(self, timeout: float = 10.0) -> None:
         """Await all currently scheduled background order tasks (used in tests and shutdown)."""
@@ -336,6 +389,14 @@ class FrontDoor:
                 remaining_s = ((effective_sent_ms + guard_ms) - int(time.time() * 1000)) / 1000.0
                 if remaining_s <= 0.05:
                     guard_exception_type = "DeadlineExceededBeforeDispatch"
+                    self._finish_deferred(
+                        None,
+                        arguments=arguments,
+                        served_version=served_version,
+                        run_id=run_id,
+                        request_id=request_id,
+                        ticket_id=ticket_id,
+                    )
                     logger.warning(
                         "Deliver guard triggered before dispatch for request_id=%s (receipt_lag_ms=%d, guard_ms=%d)",
                         request_id,
@@ -368,10 +429,20 @@ class FrontDoor:
                     }
                 else:
                     try:
-                        raw_response = await asyncio.wait_for(
-                            self.deliver_handler(arguments, served_version),
-                            timeout=remaining_s,
-                        )
+                        handler_task = asyncio.ensure_future(self.deliver_handler(arguments, served_version))
+                        try:
+                            # shield: a guard timeout must NOT cancel the work; it finishes in the background.
+                            raw_response = await asyncio.wait_for(asyncio.shield(handler_task), timeout=remaining_s)
+                        except BaseException:
+                            self._finish_deferred(
+                                handler_task,
+                                arguments=arguments,
+                                served_version=served_version,
+                                run_id=run_id,
+                                request_id=request_id,
+                                ticket_id=ticket_id,
+                            )
+                            raise
                         status = str(raw_response.get("status") or "handled")
                         if status not in VALID_DELIVER_STATUSES:
                             status = "handled"

@@ -1,0 +1,74 @@
+# Slim Run 4 discovery question bank (B6: built from Run 3 unlocking questions).
+# 10 primary questions (<=15 target; ~20-30 s total in Phase 1).
+# Drops all Run 3 questions that returned only greetings or "At 09:00: ..." background lines.
+
+background_lines:
+  - "i look after our office customers"
+  - "sunday evenings bring the most tickets"
+  - "most tickets are skips, pauses and address changes"
+  - "ask me about the kitchen"
+  - "ask me about refunds"
+  - "we want every customer sorted the same day"
+  - "refunds and store credit both went up"
+  - "the packing list for monday changed late"
+
+questions:
+  - persona: aoife
+    topic: approval_which_refunds
+    question: "Which refunds need your approval?"
+    why: "Run 3 fact #1"
+    allow_followup: false
+
+  - persona: tomas
+    topic: recognise_office_customers
+    question: "How do we recognise an office customer?"
+    why: "Run 3 fact #2"
+    allow_followup: false
+
+  - persona: declan
+    topic: allergens_on_swaps
+    question: "How do customer allergens affect meal swaps?"
+    why: "Run 3 fact #3"
+    allow_followup: false
+
+  - persona: declan
+    topic: packing_report_contents
+    question: "What goes into the weekly packing report?"
+    why: "Run 3 fact #4"
+    allow_followup: false
+
+  - persona: roisin
+    topic: duplicate_tickets
+    question: "What should we do with duplicate tickets from one customer?"
+    why: "Run 3 fact #5"
+    allow_followup: false
+
+  - persona: aoife
+    topic: approval_exact_limit
+    question: "Does a refund right at the approval limit need approval?"
+    why: "Run 3 fact #6"
+    allow_followup: false
+
+  - persona: declan
+    topic: box_skips
+    question: "What are the rules for skipping a weekly box?"
+    why: "Run 3 fact #7"
+    allow_followup: false
+
+  - persona: roisin
+    topic: reply_signature
+    question: "How should we sign customer replies?"
+    why: "Run 3 fact #8"
+    allow_followup: false
+
+  - persona: declan
+    topic: packing_cutoffs_backup
+    question: "What are the packing cutoffs for each delivery day?"
+    why: "Run 3 fact #4"
+    allow_followup: false
+
+  - persona: aoife
+    topic: missing_spoiled_backup
+    question: "How do we handle missing or spoiled items?"
+    why: "Run 3 fact #6"
+    allow_followup: false

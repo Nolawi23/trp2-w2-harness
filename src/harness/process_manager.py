@@ -78,6 +78,8 @@ class ProductProcessManager:
         app_token: str | None,
         allowed_tools: list[str],
         pin_existing_entities: bool = True,
+        classify_url: str | None = None,
+        classify_secret: str | None = None,
     ) -> dict[str, Any]:
         """Export immutable release, start isolated subprocess beside old version, health-check, and atomically switch."""
         release_dir = self.releases_base_dir / product_id / f"v{version}"
@@ -97,6 +99,8 @@ class ProductProcessManager:
             db_path=self.store.db_path,
             log_dir=self.candidate_logs_dir / run_id / f"live-v{version}",
             tmp_base_dir=self.tmp_base_dir,
+            classify_url=classify_url,
+            classify_secret=classify_secret,
         )
 
         # Start new version beside old version & verify /healthz BEFORE touching live traffic
